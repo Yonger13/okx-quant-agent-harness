@@ -19,6 +19,11 @@ from okxquant.harness import (
     ToolScope,
     ToolStatus,
 )
+from okxquant.market import (
+    ParquetDatasetStore,
+    default_btc_usdt_spec,
+    generate_synthetic_candles,
+)
 from okxquant.storage import SealedHoldoutAlreadyUsedError, SQLiteHarnessStore
 
 
@@ -269,4 +274,92 @@ def test_budget_exhaustion_and_sealed_holdout_anti_phacking_lock(tmp_path: Path)
     with pytest.raises(SealedHoldoutAlreadyUsedError):
         runner.consume_sealed_holdout("M_EVAL_2", "M_EVAL_2-V01")
 
+    store.close()
+
+
+def test_harness_end_to_end_real_parquet_backtest_and_stress_test(tmp_path: Path) -> None:
+    ds_store = ParquetDatasetStore(tmp_path / "data")
+    step = BarInterval.M15.duration_ms
+    start = 1_735_689_600_000
+    candles = generate_synthetic_candles(bar=BarInterval.M15, start_ts_ms=start, count=200)
+    manifest_path, _ = ds_store.publish_dataset(
+        dataset_id="btc_15m_e2e_v1",
+        env="synthetic",
+        instrument=default_btc_usdt_spec(),
+        bar=BarInterval.M15,
+        start_ts_ms=start,
+        end_ts_ms=start + 200 * step,
+        candles=candles,
+    )
+
+    store = SQLiteHarnessStore(tmp_path / "e2e.db")
+    runner = HarnessRunner(
+        store,
+        dataset_store=ds_store,
+        dataset_manifests={"btc_15m_e2e_v1": manifest_path},
+    )
+    mission = MissionSpec(
+        mission_id="M_E2E",
+        objective="Run end-to-end backtest and stress test via Harness tools.",
+        allowed_instruments=("BTC-USDT",),
+        allowed_bars=(BarInterval.M15,),
+        splits=DataSplits(
+            dataset_id="btc_15m_e2e_v1",
+            dev_start_ms=start,
+            dev_end_ms=start + 120 * step,
+            val_start_ms=start + 120 * step,
+            val_end_ms=start + 160 * step,
+            sealed_start_ms=start + 160 * step,
+            sealed_end_ms=start + 200 * step,
+        ),
+    )
+    runner.create_mission(mission)
+
+    adapter = RecordedAgentAdapter(
+        [
+            AgentAction(
+                action_id="E1",
+                tool="inspect_data",
+                args={"dataset_id": "btc_15m_e2e_v1", "instrument": "BTC-USDT"},
+                reason="Inspect visible data bounds",
+            ),
+            AgentAction(
+                action_id="E2",
+                tool="submit_strategy",
+                args={"spec": _valid_spec(10)},
+                reason="Submit breakout strategy",
+            ),
+            AgentAction(
+                action_id="E3",
+                tool="run_backtest",
+                args={"version_id": "M_E2E-V01", "window": "dev"},
+                reason="Run real deterministic backtest on dev window",
+            ),
+            AgentAction(
+                action_id="E4",
+                tool="stress_test",
+                args={
+                    "experiment_id": "EXP-EV-M_E2E-003",
+                    "scenarios": ["zero_cost", "ref_cost", "double_cost"],
+                },
+                reason="Verify cost sensitivity",
+            ),
+            AgentAction(
+                action_id="E5",
+                tool="compare",
+                args={"version_ids": ["M_E2E-V01"]},
+                reason="Inspect recorded experiment metrics",
+            ),
+        ]
+    )
+
+    results = runner.run("M_E2E", adapter)
+    assert all(r.status is ToolStatus.OK for r in results)
+
+    # inspect_data must strictly clip at visible_end_ms (160 bars, NOT 200)
+    assert results[0].payload["visible_bars_loaded"] == 160
+    assert results[2].payload["metrics"]["bars_evaluated"] == 120
+    assert results[2].payload["metrics"]["invariant_violation_count"] == 0
+    assert len(results[3].payload["report"]["scenarios"]) == 3
+    assert len(results[4].payload["comparison"][0]["experiments"]) == 1
     store.close()

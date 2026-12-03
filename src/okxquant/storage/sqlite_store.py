@@ -96,6 +96,21 @@ class SQLiteHarnessStore:
                     FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS experiments (
+                    experiment_id TEXT PRIMARY KEY,
+                    mission_id TEXT NOT NULL,
+                    version_id TEXT NOT NULL,
+                    dataset_id TEXT NOT NULL,
+                    window_label TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    metrics_json TEXT NOT NULL,
+                    ledger_state_hash TEXT NOT NULL,
+                    normalized_output_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (mission_id) REFERENCES missions (mission_id),
+                    FOREIGN KEY (version_id) REFERENCES strategy_versions (version_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS sealed_holdout_locks (
                     lock_key TEXT PRIMARY KEY,
                     dataset_id TEXT NOT NULL,
@@ -270,6 +285,77 @@ class SQLiteHarnessStore:
             "SELECT * FROM strategy_versions WHERE mission_id = ? ORDER BY created_at ASC",
             (mission_id,),
         ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_strategy_version(self, version_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM strategy_versions WHERE version_id = ?",
+            (version_id,),
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def record_experiment(
+        self,
+        *,
+        experiment_id: str,
+        mission_id: str,
+        version_id: str,
+        dataset_id: str,
+        window_label: str,
+        status: str,
+        metrics_json: str,
+        ledger_state_hash: str,
+        normalized_output_hash: str,
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO experiments (
+                    experiment_id, mission_id, version_id, dataset_id, window_label,
+                    status, metrics_json, ledger_state_hash, normalized_output_hash, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    experiment_id,
+                    mission_id,
+                    version_id,
+                    dataset_id,
+                    window_label,
+                    status,
+                    metrics_json,
+                    ledger_state_hash,
+                    normalized_output_hash,
+                    _utc_now(),
+                ),
+            )
+
+    def get_experiment(self, experiment_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM experiments WHERE experiment_id = ?",
+            (experiment_id,),
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_experiments(
+        self,
+        mission_id: str,
+        *,
+        version_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if version_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM experiments
+                WHERE mission_id = ? AND version_id = ?
+                ORDER BY rowid ASC
+                """,
+                (mission_id, version_id),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM experiments WHERE mission_id = ? ORDER BY rowid ASC",
+                (mission_id,),
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def record_decision(

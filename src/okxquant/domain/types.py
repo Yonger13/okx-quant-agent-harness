@@ -128,13 +128,15 @@ class Candle(BaseModel):
 class ExecutionPolicy(BaseModel):
     """Explicit bridge between target_bps allocations and resting limit orders.
 
-    Resolves pricing offset, order TTL, and rebalance deadband semantics before OMS execution.
+    Uses instrument-agnostic ``limit_offset_bps`` (plus optional tick offset) alongside
+    order TTL and rebalance deadband semantics before OMS execution.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    limit_offset_ticks: int = Field(default=1, ge=0, le=50)
-    order_ttl_bars: int = Field(default=2, ge=1, le=60)
+    limit_offset_bps: int = Field(default=50, ge=0, le=500)
+    limit_offset_ticks: int = Field(default=0, ge=0, le=500)
+    order_ttl_bars: int = Field(default=3, ge=1, le=60)
     rebalance_deadband_bps: int = Field(default=50, ge=0, le=5_000)
     min_order_notional: StrictDecimal = Field(default=Decimal("10"))
 

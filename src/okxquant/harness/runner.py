@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, Protocol
 
 from pydantic import ValidationError
 
 from okxquant.compiler import CompilationError, compile_strategy_spec
+from okxquant.engine import BacktestConfig, BacktestEngine, run_cost_stress_suite
 from okxquant.harness.models import (
     TERMINAL_MISSION_STATUSES,
     AgentAction,
@@ -24,11 +26,14 @@ from okxquant.harness.tools import (
     FinishArgs,
     InspectDataArgs,
     RecallExperimentsArgs,
+    RunBacktestArgs,
+    StressTestArgs,
     SubmitStrategyArgs,
     ToolRegistry,
     ToolScope,
     build_default_registry,
 )
+from okxquant.market import ParquetDatasetStore
 from okxquant.spec.dsl import StrategySpec
 from okxquant.storage.sqlite_store import SQLiteHarnessStore
 
@@ -70,9 +75,18 @@ class HarnessRunner:
         store: SQLiteHarnessStore,
         *,
         registry: ToolRegistry | None = None,
+        dataset_store: ParquetDatasetStore | None = None,
+        dataset_manifests: dict[str, Path] | None = None,
     ) -> None:
         self._store = store
         self._registry = registry or build_default_registry()
+        self._dataset_store = dataset_store
+        self._dataset_manifests: dict[str, Path] = dict(dataset_manifests or {})
+        self._backtest_engine = BacktestEngine()
+
+    def register_dataset_manifest(self, dataset_id: str, manifest_path: str | Path) -> None:
+        """Bind a published DatasetManifest path to a dataset_id for server-side loading."""
+        self._dataset_manifests[dataset_id] = Path(manifest_path)
 
     @property
     def registry(self) -> ToolRegistry:
@@ -201,6 +215,12 @@ class HarnessRunner:
             result, new_status = self._handle_submit_strategy(
                 spec, usage, validated_args, evidence_id
             )
+        elif isinstance(validated_args, RunBacktestArgs):
+            result, new_status = self._handle_run_backtest(
+                spec, validated_args, evidence_id
+            )
+        elif isinstance(validated_args, StressTestArgs):
+            result = self._handle_stress_test(spec, validated_args, evidence_id)
         elif isinstance(validated_args, DiagnoseDiffArgs):
             result, new_status = self._handle_diagnose_diff(validated_args, evidence_id)
         elif isinstance(validated_args, CompareArgs):
@@ -210,15 +230,15 @@ class HarnessRunner:
                 mission_id, validated_args, evidence_id
             )
         else:
-            # run_backtest / stress_test contracts are reserved for Week 2 backtester wiring
             result = ToolResult(
-                status=ToolStatus.OK,
-                evidence_id=evidence_id,
-                payload={
-                    "tool": action.tool,
-                    "queued": True,
-                    "note": "Contract validated; execution wired in W2 backtester",
-                },
+                status=ToolStatus.ERROR,
+                errors=(
+                    {
+                        "path": "tool",
+                        "code": "UNHANDLED_TOOL",
+                        "message": f"No handler registered for {action.tool!r}",
+                    },
+                ),
             )
 
         if result.status is ToolStatus.REJECTED:
@@ -392,18 +412,46 @@ class HarnessRunner:
                     },
                 ),
             )
+        payload: dict[str, Any] = {
+            "dataset_id": spec.splits.dataset_id,
+            "instrument": args.instrument,
+            "visible_window": {
+                "dev": [spec.splits.dev_start_ms, spec.splits.dev_end_ms],
+                "val": [spec.splits.val_start_ms, spec.splits.val_end_ms],
+            },
+            "sealed_holdout_redacted": True,
+        }
+        manifest_path = self._dataset_manifests.get(spec.splits.dataset_id)
+        if self._dataset_store is not None and manifest_path is not None:
+            clip_start = max(
+                spec.splits.dev_start_ms,
+                args.start_ms if args.start_ms is not None else spec.splits.dev_start_ms,
+            )
+            clip_end = min(
+                spec.splits.visible_end_ms,
+                args.end_ms if args.end_ms is not None else spec.splits.visible_end_ms,
+            )
+            manifest, candles = self._dataset_store.load_dataset(
+                manifest_path,
+                start_ms=clip_start,
+                end_ms=clip_end,
+            )
+            payload["manifest_hash"] = manifest.content_hash()
+            payload["bar"] = manifest.bar.value
+            payload["visible_bars_loaded"] = len(candles)
+            payload["dataset_quality"] = manifest.quality.model_dump(mode="json")
+            if candles:
+                payload["price_summary"] = {
+                    "first_close": str(candles[0].close),
+                    "last_close": str(candles[-1].close),
+                    "min_low": str(min(c.low for c in candles)),
+                    "max_high": str(max(c.high for c in candles)),
+                }
+
         return ToolResult(
             status=ToolStatus.OK,
             evidence_id=evidence_id,
-            payload={
-                "dataset_id": spec.splits.dataset_id,
-                "instrument": args.instrument,
-                "visible_window": {
-                    "dev": [spec.splits.dev_start_ms, spec.splits.dev_end_ms],
-                    "val": [spec.splits.val_start_ms, spec.splits.val_end_ms],
-                },
-                "sealed_holdout_redacted": True,
-            },
+            payload=payload,
         )
 
     def _handle_recall_experiments(
@@ -526,6 +574,222 @@ class HarnessRunner:
             MissionStatus.RUNNING,
         )
 
+    def _handle_run_backtest(
+        self,
+        spec: MissionSpec,
+        args: RunBacktestArgs,
+        evidence_id: str,
+    ) -> tuple[ToolResult, MissionStatus]:
+        version_row = self._store.get_strategy_version(args.version_id)
+        if version_row is None or version_row["mission_id"] != spec.mission_id:
+            return (
+                ToolResult(
+                    status=ToolStatus.REJECTED,
+                    errors=(
+                        {
+                            "path": "version_id",
+                            "code": "UNKNOWN_VERSION_ID",
+                            "message": f"Strategy version {args.version_id!r} not found in mission",
+                        },
+                    ),
+                ),
+                MissionStatus.RUNNING,
+            )
+
+        manifest_path = self._dataset_manifests.get(spec.splits.dataset_id)
+        if self._dataset_store is None or manifest_path is None:
+            return (
+                ToolResult(
+                    status=ToolStatus.ERROR,
+                    errors=(
+                        {
+                            "path": "dataset",
+                            "code": "DATASET_NOT_BOUND",
+                            "message": (
+                                f"Dataset {spec.splits.dataset_id!r} is not mounted in Harness"
+                            ),
+                        },
+                    ),
+                ),
+                MissionStatus.RUNNING,
+            )
+
+        dsl_spec = StrategySpec.model_validate_json(version_row["spec_json"])
+        compiled = compile_strategy_spec(
+            dsl_spec,
+            limits=spec.protocol.complexity_limits,
+            allowed_instruments=set(spec.allowed_instruments),
+            allowed_bars=set(spec.allowed_bars),
+            max_target_bps=spec.protocol.max_target_bps,
+            version_id=args.version_id,
+        )
+
+        if args.window == "dev":
+            win_start, win_end = spec.splits.dev_start_ms, spec.splits.dev_end_ms
+        else:
+            win_start, win_end = spec.splits.val_start_ms, spec.splits.val_end_ms
+
+        manifest, candles = self._dataset_store.load_dataset(
+            manifest_path,
+            start_ms=win_start,
+            end_ms=win_end,
+        )
+        if not candles:
+            return (
+                ToolResult(
+                    status=ToolStatus.REJECTED,
+                    errors=(
+                        {
+                            "path": "window",
+                            "code": "EMPTY_WINDOW",
+                            "message": f"No confirmed candles found in {args.window!r} window",
+                        },
+                    ),
+                ),
+                MissionStatus.RUNNING,
+            )
+
+        cfg = BacktestConfig(
+            fee_bps=spec.protocol.fee_bps,
+            slippage_bps=spec.protocol.slippage_bps,
+        )
+        exp_id = f"EXP-{evidence_id}"
+        bt = self._backtest_engine.run(
+            strategy=compiled,
+            candles=candles,
+            instrument=manifest.instrument,
+            config=cfg,
+            dataset_id=spec.splits.dataset_id,
+            window_label=args.window,
+            run_id=exp_id,
+        )
+
+        exp_status = "ok"
+        next_status = MissionStatus.RUNNING
+        quarantined = False
+        if bt.metrics.invariant_violation_count > 0:
+            exp_status = "quarantined"
+            next_status = MissionStatus.BLOCKED_BY_ENGINE
+            quarantined = True
+
+        self._store.record_experiment(
+            experiment_id=exp_id,
+            mission_id=spec.mission_id,
+            version_id=args.version_id,
+            dataset_id=spec.splits.dataset_id,
+            window_label=args.window,
+            status=exp_status,
+            metrics_json=bt.metrics.model_dump_json(),
+            ledger_state_hash=bt.ledger_state_hash,
+            normalized_output_hash=bt.normalized_output_hash,
+        )
+
+        return (
+            ToolResult(
+                status=ToolStatus.OK,
+                evidence_id=evidence_id,
+                payload={
+                    "experiment_id": exp_id,
+                    "version_id": args.version_id,
+                    "window": args.window,
+                    "status": exp_status,
+                    "quarantined": quarantined,
+                    "metrics": bt.metrics.model_dump(mode="json"),
+                    "ledger_state_hash": bt.ledger_state_hash,
+                    "normalized_output_hash": bt.normalized_output_hash,
+                },
+            ),
+            next_status,
+        )
+
+    def _handle_stress_test(
+        self,
+        spec: MissionSpec,
+        args: StressTestArgs,
+        evidence_id: str,
+    ) -> ToolResult:
+        exp_row = self._store.get_experiment(args.experiment_id)
+        if exp_row is None or exp_row["mission_id"] != spec.mission_id:
+            return ToolResult(
+                status=ToolStatus.REJECTED,
+                errors=(
+                    {
+                        "path": "experiment_id",
+                        "code": "UNKNOWN_EXPERIMENT_ID",
+                        "message": f"Experiment {args.experiment_id!r} not found in mission",
+                    },
+                ),
+            )
+
+        manifest_path = self._dataset_manifests.get(spec.splits.dataset_id)
+        if self._dataset_store is None or manifest_path is None:
+            return ToolResult(
+                status=ToolStatus.ERROR,
+                errors=(
+                    {
+                        "path": "dataset",
+                        "code": "DATASET_NOT_BOUND",
+                        "message": f"Dataset {spec.splits.dataset_id!r} is not mounted in Harness",
+                    },
+                ),
+            )
+
+        version_row = self._store.get_strategy_version(exp_row["version_id"])
+        assert version_row is not None
+        dsl_spec = StrategySpec.model_validate_json(version_row["spec_json"])
+        compiled = compile_strategy_spec(
+            dsl_spec,
+            limits=spec.protocol.complexity_limits,
+            allowed_instruments=set(spec.allowed_instruments),
+            allowed_bars=set(spec.allowed_bars),
+            max_target_bps=spec.protocol.max_target_bps,
+            version_id=exp_row["version_id"],
+        )
+
+        window = str(exp_row["window_label"])
+        win_start, win_end = (
+            (spec.splits.dev_start_ms, spec.splits.dev_end_ms)
+            if window == "dev"
+            else (spec.splits.val_start_ms, spec.splits.val_end_ms)
+        )
+        manifest, candles = self._dataset_store.load_dataset(
+            manifest_path, start_ms=win_start, end_ms=win_end
+        )
+        base_cfg = BacktestConfig(
+            fee_bps=spec.protocol.fee_bps,
+            slippage_bps=spec.protocol.slippage_bps,
+        )
+        try:
+            report = run_cost_stress_suite(
+                strategy=compiled,
+                candles=candles,
+                instrument=manifest.instrument,
+                base_config=base_cfg,
+                dataset_id=spec.splits.dataset_id,
+                window_label=window,
+                scenarios=args.scenarios,
+            )
+        except ValueError as exc:
+            return ToolResult(
+                status=ToolStatus.REJECTED,
+                errors=(
+                    {
+                        "path": "scenarios",
+                        "code": "INVALID_STRESS_SCENARIO",
+                        "message": str(exc),
+                    },
+                ),
+            )
+
+        return ToolResult(
+            status=ToolStatus.OK,
+            evidence_id=evidence_id,
+            payload={
+                "experiment_id": args.experiment_id,
+                "report": report.model_dump(mode="json"),
+            },
+        )
+
     def _handle_diagnose_diff(
         self,
         args: DiagnoseDiffArgs,
@@ -565,15 +829,26 @@ class HarnessRunner:
                     },
                 ),
             )
-        summary = [
-            {
-                "version_id": vid,
-                "parent_version_id": all_versions[vid]["parent_version_id"],
-                "warmup_bars": all_versions[vid]["warmup_bars"],
-                "complexity": json.loads(all_versions[vid]["complexity_json"]),
-            }
-            for vid in args.version_ids
-        ]
+        summary = []
+        for vid in args.version_ids:
+            exps = self._store.list_experiments(mission_id, version_id=vid)
+            summary.append(
+                {
+                    "version_id": vid,
+                    "parent_version_id": all_versions[vid]["parent_version_id"],
+                    "warmup_bars": all_versions[vid]["warmup_bars"],
+                    "complexity": json.loads(all_versions[vid]["complexity_json"]),
+                    "experiments": [
+                        {
+                            "experiment_id": e["experiment_id"],
+                            "window": e["window_label"],
+                            "status": e["status"],
+                            "metrics": json.loads(e["metrics_json"]),
+                        }
+                        for e in exps
+                    ],
+                }
+            )
         return ToolResult(
             status=ToolStatus.OK,
             evidence_id=evidence_id,

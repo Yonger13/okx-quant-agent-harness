@@ -9,6 +9,8 @@ description = "OKX Quant Agent Harness: deterministic quantitative research, val
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "httpx>=0.28,<1.0",
+    "pyarrow>=18.0,<25.0",
     "pydantic>=2.10,<3.0",
 ]
 
@@ -42,3 +44,7 @@ python_version = "3.12"
 strict = true
 mypy_path = "src"
 packages = ["okxquant"]
+
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*"]
+ignore_missing_imports = true

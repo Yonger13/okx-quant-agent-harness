@@ -8,8 +8,9 @@
 - **可证伪的 AI Agent + Quant Infra 工程实践**：把研究 Agent 限制在受控 DSL、预算账本、封存测试集和服务端工具边界内，并通过回放差异诊断让 Agent 区分“策略无效”与“执行/账本故障”。
 - **长期可扩展的个人量化底座**：底层交易与回测引擎面向原生 `Strategy` 协议设计，AI 编译出的受限 DSL 与个人手写的 Python/ML 策略共用同一套多周期行情、风控、OMS 与精确账本。
 
-> **当前进度（`v0.1.0-alpha` — Week 1 契约与核心底座已落地）**
-> - 已落地并全量测试通过：Domain 强类型模型、Decimal 多币种精确账本、原生 `Strategy` 协议与基准策略、带 AlphaAgent 复杂度上限的 `strategy/1` DSL 编译器、受控 Harness 状态机、MCP 兼容工具注册表、SQLite 持久化与封存集防重查锁。
+> **当前进度（`v0.1.0-alpha` — W1 契约底座 + W2 行情与确定性回测引擎已落地）**
+> - **W1 已完成**：Domain 强类型模型、Decimal 多币种精确账本、原生 `Strategy` 协议与基准策略、带 AlphaAgent 复杂度上限的 `strategy/1` DSL 编译器、受控 Harness 状态机、MCP 兼容工具注册表、SQLite 持久化与封存集防重查锁。
+> - **W2 已完成**：OKX v5 公共历史 K 线分页回溯、冲突/缺口校验、原子每日 Parquet + SHA-256 清单验证、确定性事件驱动回测引擎（次根撮合/滑点/成交量占比/TTL/再平衡死区）、成本与延迟压力测试、未来 10 根 K 线扰动防前视验证，以及真实 `inspect_data` / `run_backtest` / `stress_test` 接入 Harness。
 > - 完整架构规划见 [OKX量化系统全项目规划.md](OKX量化系统全项目规划.md)，分阶段详细落地计划见 [docs/EXECUTION_PLAN.md](docs/EXECUTION_PLAN.md)。
 > - 首版仅覆盖历史回测、本地实时模拟（Paper）和 OKX 模拟盘（Demo），**不包含真实资金实盘下单**。
 
@@ -61,6 +62,10 @@ uv run okxq validate-dsl configs/sample_strategy.json
 uv run okxq demo-ledger
 uv run okxq demo-harness
 uv run okxq export-mcp-tools
+
+# 4. 生成离线 Parquet 数据集并运行确定性回测 + 成本压力测试 + 防前视检验
+uv run okxq data fetch --synthetic --dataset-id sample_btc_15m --bar 15m --count 240
+uv run okxq backtest --manifest runtime/data/manifests/sample_btc_15m.json --strategy configs/sample_strategy.json --stress --check-lookahead
 ```
 
 另附早期离线差异回放与事件缩减概念验证原型（Node.js 18+，无第三方依赖）：
@@ -77,12 +82,14 @@ node experiments/replay-diff/demo.mjs replay experiments/replay-diff/evidence/te
 .
 ├── src/okxquant/
 │   ├── domain/       # Decimal 领域模型、多周期 BarInterval、ExecutionPolicy、ReplayClock
+│   ├── market/       # OKX v5 历史 K 线回溯、缺口/冲突校验、原子 Parquet + SHA-256 清单
 │   ├── ledger/       # 多币种精确账本、冻结/解冻、跨流成交幂等与不变量自检
 │   ├── strategy/     # 原生 Strategy 协议 + NoTrade / BuyAndHold / SMA 5-20 基准
 │   ├── spec/         # strategy/1 DSL Schema 与 AlphaAgent 复杂度上限定义
 │   ├── compiler/     # 静态类型检查、防前视校验、规范化哈希与 DSL 编译器
+│   ├── engine/       # 确定性事件驱动回测引擎、成本/延迟压力测试与未来扰动防前视校验
 │   ├── harness/      # 任务状态机、MCP 兼容 ToolRegistry、预算与三层可靠性评分卡
-│   ├── storage/      # SQLite WAL 持久化与防 p-hacking 封存区间锁
+│   ├── storage/      # SQLite WAL 持久化（含 experiments 与封存区间硬锁）
 │   └── cli/          # `okxq` 命令行工具
 ├── tests/
 │   ├── unit/         # 账本手算用例、DSL 编译器与复杂度/防前视单测

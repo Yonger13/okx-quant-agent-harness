@@ -17,8 +17,9 @@
   "cooldown_bars": 4,
   "stop_loss_bps": 150,
   "execution_policy": {
-    "limit_offset_ticks": 1,
-    "order_ttl_bars": 2,
+    "limit_offset_bps": 80,
+    "limit_offset_ticks": 0,
+    "order_ttl_bars": 3,
     "rebalance_deadband_bps": 50,
     "min_order_notional": "10"
   }

@@ -27,7 +27,7 @@
 | 周次 | PR / 交付模块 | 具体工程任务 | 验收门槛（必须自动化通过） |
 |---|---|---|---|
 | **W1（已完成）** | `v0.1-contracts` | `pyproject.toml`/`uv` 骨架、`domain/`、`ledger/`、`strategy/`、`spec/`、`compiler/`、`harness/`、`storage/`、`cli/` | `pytest`、`ruff`、`mypy --strict` 全绿；第 11 节 USDT/BTC 扣费手算一致；非法 DSL 与封存越权全部拦截 |
-| **W2** | `market-data` + `backtest-engine` | 1. OKX REST `history-candles` 分页采集（`1m/15m/1h`）、缺口检查、Parquet 原子写入 + SHA-256 清单；<br>2. 事件驱动回测引擎（虚拟时钟、次根 K 线收盘滑点 + 成交量占比撮合、再平衡死区、`ExecutionPolicy` 限价 TTL）；<br>3. `run_backtest` & `stress_test`（0x/1x/2x 成本）接入 Harness | 同一数据与规则连跑 3 次输出哈希 100% 一致；未来 10 根 K 线扰动前序订单与现金流完全不变；`NoTrade` 现金零漂移 |
+| **W2（已完成）** | `market-data` + `backtest-engine` | 1. OKX REST `history-candles` 分页采集（`1m/15m/1h`）、缺口/冲突检查、Parquet 原子写入 + SHA-256 清单；<br>2. 事件驱动回测引擎（虚拟时钟、次根 K 线收盘滑点 + 成交量占比撮合、再平衡死区、`ExecutionPolicy` 限价 TTL）；<br>3. 真实 `inspect_data` / `run_backtest` / `stress_test` 接入 Harness 与 SQLite `experiments` | 同一数据与规则连跑 3 次输出哈希 100% 一致；未来 10 根 K 线扰动前序订单与现金流完全不变；`NoTrade` 现金零漂移 |
 | **W3** | `llm-adapter` + `offline-diagnostics` | 1. 接入 1 个真实 LLM 适配器（支持模型分层路由：强模型决策、轻模型摘要）与完整调用归档；<br>2. 行为相似度去重（比较开发窗口目标仓位序列、换手与触发时点）+ 分支探索提示；<br>3. 离线版 `diagnose_diff`（账务不变量破坏 / 双版本回测内核分歧 → 隔离脏实验） | 只给自然语言研究目标，真实 LLM 独立产出合法且非基准规则；注入费用重复扣除故障后，Agent 停止错误调参并触发 `BLOCKED_BY_ENGINE` |
 | **W4** | `sealed-evaluator` + `mcp-server` + `report-ui` | 1. 独立终评进程（只读封存区间、消费 `sealed_holdout_locks`、一次红队反方自检闸门）；<br>2. 薄封装本地 MCP Server（直接挂载 `ToolRegistry`）；<br>3. 轻量只读报告页（FastAPI + 服务端模板：任务时间线、策略版本树、证据卡） | 独立终评对研究上下文零回流；重复打开已用封存集必报 `SealedHoldoutAlreadyUsedError`；外部 MCP 客户端可安全调用 `inspect_data` / `run_backtest` |
 | **W5** | `m1-benchmarks` | 在 `15m/1h` BTC-USDT / ETH-USDT 上跑 1 组冻结对照实验（固定均线、随机规则、一次性提案、迭代 Agent + 故障注入消融），输出三层可靠性指标与费用报表 | `README.md` 更新实测对照表与一键离线复现命令；打 `v0.1.0` Release Tag |
