@@ -1,0 +1,348 @@
+"""Persistent SQLite WAL storage implementing Section 03 storage and anti-p-hacking contracts."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from okxquant.harness.models import (
+    AgentAction,
+    BudgetUsage,
+    MissionSpec,
+    MissionStatus,
+    ToolResult,
+)
+
+
+class SealedHoldoutAlreadyUsedError(RuntimeError):
+    """Raised when attempting to re-evaluate an already consumed sealed holdout interval."""
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class SQLiteHarnessStore:
+    """Crash-safe SQLite repository for mission state, strategy lineage, and idempotency."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self._db_path = str(db_path)
+        if self._db_path != ":memory:":
+            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self._db_path)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def _init_schema(self) -> None:
+        with self._conn:
+            if self._db_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS missions (
+                    mission_id TEXT PRIMARY KEY,
+                    spec_json TEXT NOT NULL,
+                    protocol_hash TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    budget_usage_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS strategy_versions (
+                    version_id TEXT PRIMARY KEY,
+                    mission_id TEXT NOT NULL,
+                    canonical_hash TEXT NOT NULL,
+                    parent_version_id TEXT,
+                    hypothesis TEXT NOT NULL,
+                    spec_json TEXT NOT NULL,
+                    complexity_json TEXT NOT NULL,
+                    warmup_bars INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE (mission_id, canonical_hash),
+                    FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS tool_calls (
+                    mission_id TEXT NOT NULL,
+                    action_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    args_json TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    cited_evidence_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    evidence_id TEXT,
+                    result_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (mission_id, action_id),
+                    FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS decisions (
+                    decision_id TEXT PRIMARY KEY,
+                    mission_id TEXT NOT NULL,
+                    version_id TEXT,
+                    decision_type TEXT NOT NULL,
+                    rationale TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS sealed_holdout_locks (
+                    lock_key TEXT PRIMARY KEY,
+                    dataset_id TEXT NOT NULL,
+                    sealed_start_ms INTEGER NOT NULL,
+                    sealed_end_ms INTEGER NOT NULL,
+                    protocol_hash TEXT NOT NULL,
+                    mission_id TEXT NOT NULL,
+                    version_id TEXT NOT NULL,
+                    locked_at TEXT NOT NULL
+                );
+                """
+            )
+
+    def create_mission(self, spec: MissionSpec) -> None:
+        now = _utc_now()
+        usage = BudgetUsage()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO missions (
+                    mission_id, spec_json, protocol_hash, status,
+                    budget_usage_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    spec.mission_id,
+                    spec.model_dump_json(),
+                    spec.protocol.protocol_hash(),
+                    MissionStatus.PROTOCOL_LOCKED.value,
+                    usage.model_dump_json(),
+                    now,
+                    now,
+                ),
+            )
+
+    def get_mission(self, mission_id: str) -> tuple[MissionSpec, MissionStatus, BudgetUsage]:
+        row = self._conn.execute(
+            "SELECT spec_json, status, budget_usage_json FROM missions WHERE mission_id = ?",
+            (mission_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Mission not found: {mission_id!r}")
+        spec = MissionSpec.model_validate_json(row["spec_json"])
+        status = MissionStatus(row["status"])
+        usage = BudgetUsage.model_validate_json(row["budget_usage_json"])
+        return spec, status, usage
+
+    def update_mission_state(
+        self,
+        mission_id: str,
+        *,
+        status: MissionStatus,
+        usage: BudgetUsage,
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE missions
+                SET status = ?, budget_usage_json = ?, updated_at = ?
+                WHERE mission_id = ?
+                """,
+                (status.value, usage.model_dump_json(), _utc_now(), mission_id),
+            )
+
+    def get_cached_tool_result(self, mission_id: str, action_id: str) -> ToolResult | None:
+        row = self._conn.execute(
+            "SELECT result_json FROM tool_calls WHERE mission_id = ? AND action_id = ?",
+            (mission_id, action_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return ToolResult.model_validate_json(row["result_json"])
+
+    def record_tool_call(
+        self,
+        *,
+        mission_id: str,
+        action: AgentAction,
+        result: ToolResult,
+    ) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM tool_calls WHERE mission_id = ?",
+            (mission_id,),
+        ).fetchone()
+        next_seq = int(row["max_seq"]) + 1
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO tool_calls (
+                    mission_id, action_id, seq, tool_name, args_json, reason,
+                    cited_evidence_json, status, evidence_id, result_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mission_id,
+                    action.action_id,
+                    next_seq,
+                    action.tool,
+                    json.dumps(action.args, sort_keys=True, ensure_ascii=False),
+                    action.reason,
+                    json.dumps(list(action.cited_evidence_ids)),
+                    result.status.value,
+                    result.evidence_id,
+                    result.model_dump_json(),
+                    _utc_now(),
+                ),
+            )
+        return next_seq
+
+    def list_tool_calls(self, mission_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM tool_calls WHERE mission_id = ? ORDER BY seq ASC",
+            (mission_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def known_evidence_ids(self, mission_id: str) -> set[str]:
+        rows = self._conn.execute(
+            """
+            SELECT evidence_id FROM tool_calls
+            WHERE mission_id = ? AND evidence_id IS NOT NULL
+            """,
+            (mission_id,),
+        ).fetchall()
+        return {str(r["evidence_id"]) for r in rows}
+
+    def find_strategy_by_hash(self, mission_id: str, canonical_hash: str) -> str | None:
+        row = self._conn.execute(
+            """
+            SELECT version_id FROM strategy_versions
+            WHERE mission_id = ? AND canonical_hash = ?
+            """,
+            (mission_id, canonical_hash),
+        ).fetchone()
+        return None if row is None else str(row["version_id"])
+
+    def register_strategy_version(
+        self,
+        *,
+        mission_id: str,
+        version_id: str,
+        canonical_hash: str,
+        parent_version_id: str | None,
+        hypothesis: str,
+        spec_json: str,
+        complexity_json: str,
+        warmup_bars: int,
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO strategy_versions (
+                    version_id, mission_id, canonical_hash, parent_version_id,
+                    hypothesis, spec_json, complexity_json, warmup_bars, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    version_id,
+                    mission_id,
+                    canonical_hash,
+                    parent_version_id,
+                    hypothesis,
+                    spec_json,
+                    complexity_json,
+                    warmup_bars,
+                    _utc_now(),
+                ),
+            )
+
+    def list_strategy_versions(self, mission_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM strategy_versions WHERE mission_id = ? ORDER BY created_at ASC",
+            (mission_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_decision(
+        self,
+        *,
+        decision_id: str,
+        mission_id: str,
+        version_id: str | None,
+        decision_type: str,
+        rationale: str,
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO decisions (
+                    decision_id, mission_id, version_id, decision_type, rationale, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (decision_id, mission_id, version_id, decision_type, rationale, _utc_now()),
+            )
+
+    def get_latest_decision(self, mission_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            """
+            SELECT * FROM decisions WHERE mission_id = ?
+            ORDER BY rowid DESC LIMIT 1
+            """,
+            (mission_id,),
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def acquire_sealed_holdout_lock(
+        self,
+        *,
+        mission_id: str,
+        version_id: str,
+        dataset_id: str,
+        sealed_start_ms: int,
+        sealed_end_ms: int,
+        protocol_hash: str,
+    ) -> str:
+        """One-shot lock preventing repeated holdout peeking even under renamed mission IDs."""
+        lock_key = f"{dataset_id}:{sealed_start_ms}:{sealed_end_ms}:{protocol_hash}"
+        try:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO sealed_holdout_locks (
+                        lock_key, dataset_id, sealed_start_ms, sealed_end_ms,
+                        protocol_hash, mission_id, version_id, locked_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        lock_key,
+                        dataset_id,
+                        sealed_start_ms,
+                        sealed_end_ms,
+                        protocol_hash,
+                        mission_id,
+                        version_id,
+                        _utc_now(),
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise SealedHoldoutAlreadyUsedError(
+                f"Sealed holdout lock {lock_key!r} has already been consumed; "
+                "cannot re-query sealed test interval"
+            ) from exc
+        return lock_key
+
+    def is_sealed_holdout_consumed(self, mission_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sealed_holdout_locks WHERE mission_id = ? LIMIT 1",
+            (mission_id,),
+        ).fetchone()
+        return row is not None

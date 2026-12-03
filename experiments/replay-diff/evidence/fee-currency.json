@@ -1,0 +1,42 @@
+{
+  "trace": {
+    "schema": "okx-diff-demo/1",
+    "complete": true,
+    "variant": "quote-only",
+    "events": [
+      {
+        "id": "s",
+        "type": "submit",
+        "order": "O1",
+        "requires": []
+      },
+      {
+        "id": "f",
+        "type": "fill",
+        "order": "O1",
+        "trade": "T1",
+        "feed": "ws",
+        "qtySats": 100000,
+        "costMicro": 59900000,
+        "feeCcy": "BTC",
+        "feeUnits": 1000,
+        "requires": [
+          "s"
+        ]
+      }
+    ]
+  },
+  "hash": "e3d0b33158b87c90e9a134b1ec854c526d4e5a010bdc7b8ca182213d32fc38c2",
+  "signature": {
+    "event": "f",
+    "stage": "ledger",
+    "left": [
+      99000,
+      940100000
+    ],
+    "right": [
+      100000,
+      940099990
+    ]
+  }
+}

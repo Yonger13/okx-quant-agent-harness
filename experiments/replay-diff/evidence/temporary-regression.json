@@ -1,0 +1,38 @@
+{
+  "trace": {
+    "schema": "okx-diff-demo/1",
+    "complete": true,
+    "variant": "allow-regression",
+    "events": [
+      {
+        "id": "s",
+        "type": "submit",
+        "order": "O1",
+        "requires": []
+      },
+      {
+        "id": "c",
+        "type": "cancel",
+        "order": "O1",
+        "requires": [
+          "s"
+        ]
+      },
+      {
+        "id": "late",
+        "type": "live",
+        "order": "O1",
+        "requires": [
+          "s"
+        ]
+      }
+    ]
+  },
+  "hash": "dbba26bc3936f5673160610381f5abc4670a53f8024200820087ae280cbdd005",
+  "signature": {
+    "event": "late",
+    "stage": "oms",
+    "left": "canceled",
+    "right": "live"
+  }
+}

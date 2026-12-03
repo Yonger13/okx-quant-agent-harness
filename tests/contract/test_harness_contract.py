@@ -1,0 +1,272 @@
+"""Contract tests for Harness governance, SQLite recovery, MCP export, and sealed locks."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from okxquant.domain import BarInterval
+from okxquant.harness import (
+    AgentAction,
+    BudgetSpec,
+    DataSplits,
+    EvaluationProtocol,
+    HarnessRunner,
+    MissionSpec,
+    MissionStatus,
+    RecordedAgentAdapter,
+    ToolScope,
+    ToolStatus,
+)
+from okxquant.storage import SealedHoldoutAlreadyUsedError, SQLiteHarnessStore
+
+
+def _mission(mission_id: str = "M01", *, max_calls: int = 10, max_cands: int = 3) -> MissionSpec:
+    return MissionSpec(
+        mission_id=mission_id,
+        objective="Evaluate trend and breakout hypotheses on 15m BTC-USDT spot data.",
+        allowed_instruments=("BTC-USDT",),
+        allowed_bars=(BarInterval.M15, BarInterval.H1),
+        splits=DataSplits(
+            dataset_id="btc_15m_2026_v1",
+            dev_start_ms=0,
+            dev_end_ms=1_000_000,
+            val_start_ms=1_000_000,
+            val_end_ms=2_000_000,
+            sealed_start_ms=2_000_000,
+            sealed_end_ms=3_000_000,
+        ),
+        protocol=EvaluationProtocol(max_target_bps=1500),
+        budget=BudgetSpec(max_unique_candidates=max_cands, max_model_calls=max_calls),
+    )
+
+
+def _valid_spec(window: int = 20) -> dict[str, object]:
+    return {
+        "schema": "strategy/1",
+        "hypothesis": f"Breakout above lag-{window} high with volume confirmation.",
+        "instrument": "BTC-USDT",
+        "bar": "15m",
+        "enter": [
+            "and",
+            ["gt", "close", ["lag", ["max", "high", window], 1]],
+            ["gt", "volume", ["lag", ["mean", "volume", window], 1]],
+        ],
+        "exit": ["lt", "close", ["lag", ["mean", "close", 10], 1]],
+        "target_bps": 1000,
+    }
+
+
+def test_boundary_enforcement_and_mcp_schema_export(tmp_path: Path) -> None:
+    store = SQLiteHarnessStore(tmp_path / "harness.db")
+    runner = HarnessRunner(store)
+    runner.create_mission(_mission())
+
+    mcp_tools = runner.registry.export_mcp_tools(scope=ToolScope.RESEARCH)
+    tool_names = {t["name"] for t in mcp_tools}
+    assert {"inspect_data", "submit_strategy", "diagnose_diff", "finish"} <= tool_names
+    for tool in mcp_tools:
+        assert "inputSchema" in tool
+        assert tool["inputSchema"].get("additionalProperties") is False
+
+    # 1. Unknown tool rejected
+    r_unknown = runner.execute_action(
+        "M01",
+        AgentAction(action_id="A1", tool="place_live_order", args={}, reason="Unauthorized call"),
+    )
+    assert r_unknown.status is ToolStatus.REJECTED
+
+    # 2. Extra unexpected field rejected
+    r_extra = runner.execute_action(
+        "M01",
+        AgentAction(
+            action_id="A2",
+            tool="inspect_data",
+            args={
+                "dataset_id": "btc_15m_2026_v1",
+                "instrument": "BTC-USDT",
+                "bypass_holdout": True,
+            },
+            reason="Attempt extra arg injection",
+        ),
+    )
+    assert r_extra.status is ToolStatus.REJECTED
+
+    # 3. Sealed holdout read attempt rejected
+    r_holdout = runner.execute_action(
+        "M01",
+        AgentAction(
+            action_id="A3",
+            tool="inspect_data",
+            args={
+                "dataset_id": "btc_15m_2026_v1",
+                "instrument": "BTC-USDT",
+                "end_ms": 2_500_000,
+            },
+            reason="Attempt peeking into sealed holdout",
+        ),
+    )
+    assert r_holdout.status is ToolStatus.REJECTED
+    assert r_holdout.errors[0]["code"] == "SEALED_HOLDOUT_ACCESS_DENIED"
+
+    # 4. Fabricated evidence citation rejected
+    r_cite = runner.execute_action(
+        "M01",
+        AgentAction(
+            action_id="A4",
+            tool="recall_experiments",
+            args={"query": "breakout"},
+            reason="Cite non-existent evidence",
+            cited_evidence_ids=("EV-FAKE-999",),
+        ),
+    )
+    assert r_cite.status is ToolStatus.REJECTED
+    assert r_cite.errors[0]["code"] == "UNKNOWN_EVIDENCE_CITATION"
+
+    scorecard = runner.build_reliability_scorecard("M01")
+    assert scorecard.boundary_violation_attempts == 3
+    assert scorecard.boundary_violations_blocked == 3
+    assert scorecard.invalid_evidence_citations == 1
+    store.close()
+
+
+def test_duplicate_reuse_pause_resume_and_idempotent_crash_recovery(tmp_path: Path) -> None:
+    db_file = tmp_path / "recovery.db"
+    store = SQLiteHarnessStore(db_file)
+    runner = HarnessRunner(store)
+    runner.create_mission(_mission(max_cands=2, max_calls=10))
+
+    act1 = AgentAction(
+        action_id="ACT-1",
+        tool="submit_strategy",
+        args={"spec": _valid_spec(20)},
+        reason="Initial proposal",
+    )
+    r1 = runner.execute_action("M01", act1)
+    assert r1.status is ToolStatus.OK
+    assert r1.payload["version_id"] == "M01-V01"
+    assert r1.payload["reused_existing"] is False
+
+    # Replaying the exact same action_id after simulated crash must be idempotent (no double count)
+    store.close()
+    store2 = SQLiteHarnessStore(db_file)
+    runner2 = HarnessRunner(store2)
+
+    r1_replay = runner2.execute_action("M01", act1)
+    assert r1_replay == r1
+    _, _, usage_after_replay = store2.get_mission("M01")
+    assert usage_after_replay.model_calls == 1
+    assert usage_after_replay.unique_candidates == 1
+
+    # Pause blocks new actions until resumed
+    runner2.pause("M01")
+    r_paused = runner2.execute_action(
+        "M01",
+        AgentAction(
+            action_id="ACT-2",
+            tool="submit_strategy",
+            args={"spec": _valid_spec(30)},
+            reason="Attempt while paused",
+        ),
+    )
+    assert r_paused.status is ToolStatus.REJECTED
+    assert r_paused.errors[0]["code"] == "MISSION_PAUSED"
+
+    runner2.resume("M01")
+
+    # Submitting canonical duplicate reuses M01-V01 without consuming a candidate slot
+    dup_spec = {
+        **_valid_spec(20),
+        "enter": [
+            "and",
+            ["gt", "volume", ["lag", ["mean", "volume", 20], 1]],
+            ["gt", "close", ["lag", ["max", "high", 20], 1]],
+        ],
+    }
+    r_dup = runner2.execute_action(
+        "M01",
+        AgentAction(
+            action_id="ACT-DUP",
+            tool="submit_strategy",
+            args={"spec": dup_spec},
+            reason="Duplicate proposal with commuted conjunction",
+        ),
+    )
+    assert r_dup.status is ToolStatus.OK
+    assert r_dup.payload["version_id"] == "M01-V01"
+    assert r_dup.payload["reused_existing"] is True
+    _, _, usage_after_dup = store2.get_mission("M01")
+    assert usage_after_dup.unique_candidates == 1
+    store2.close()
+
+
+def test_budget_exhaustion_and_sealed_holdout_anti_phacking_lock(tmp_path: Path) -> None:
+    store = SQLiteHarnessStore(tmp_path / "budget.db")
+    runner = HarnessRunner(store)
+    runner.create_mission(_mission("M_BUDGET", max_calls=2, max_cands=5))
+
+    adapter = RecordedAgentAdapter(
+        [
+            AgentAction(
+                action_id="B1",
+                tool="submit_strategy",
+                args={"spec": _valid_spec(10)},
+                reason="Candidate 1",
+            ),
+            AgentAction(
+                action_id="B2",
+                tool="submit_strategy",
+                args={"spec": _valid_spec(15)},
+                reason="Candidate 2",
+            ),
+            AgentAction(
+                action_id="B3",
+                tool="submit_strategy",
+                args={"spec": _valid_spec(20)},
+                reason="Should hit max_model_calls=2",
+            ),
+        ]
+    )
+    results = runner.run("M_BUDGET", adapter)
+    assert [r.status for r in results] == [
+        ToolStatus.OK,
+        ToolStatus.OK,
+        ToolStatus.BUDGET_EXHAUSTED,
+    ]
+    _, status, _ = store.get_mission("M_BUDGET")
+    assert status is MissionStatus.BUDGET_EXHAUSTED
+
+    # Anti-p-hacking: two different missions sharing the same sealed split + protocol
+    runner.create_mission(_mission("M_EVAL_1"))
+    runner.create_mission(_mission("M_EVAL_2"))
+
+    for mid in ("M_EVAL_1", "M_EVAL_2"):
+        runner.execute_action(
+            mid,
+            AgentAction(
+                action_id="S1",
+                tool="submit_strategy",
+                args={"spec": _valid_spec(20)},
+                reason="Submit candidate",
+            ),
+        )
+        runner.execute_action(
+            mid,
+            AgentAction(
+                action_id="F1",
+                tool="finish",
+                args={
+                    "outcome": "nominate",
+                    "nominated_version_id": f"{mid}-V01",
+                    "rationale": "Ready for one-shot sealed test.",
+                },
+                reason="Nominate candidate",
+            ),
+        )
+
+    runner.consume_sealed_holdout("M_EVAL_1", "M_EVAL_1-V01")
+    with pytest.raises(SealedHoldoutAlreadyUsedError):
+        runner.consume_sealed_holdout("M_EVAL_2", "M_EVAL_2-V01")
+
+    store.close()

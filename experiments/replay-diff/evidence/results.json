@@ -1,0 +1,215 @@
+[
+  {
+    "name": "duplicate",
+    "inputCount": 20,
+    "retained": 3,
+    "retainedIds": [
+      "s",
+      "f",
+      "r"
+    ],
+    "checks": 39,
+    "outcome": "internal-difference",
+    "first": {
+      "event": "r",
+      "stage": "merge",
+      "left": 100000,
+      "right": 200000
+    },
+    "endDiff": true,
+    "end": [
+      {
+        "oms": "canceled",
+        "merge": 100000,
+        "ledger": [
+          100000,
+          940040100
+        ]
+      },
+      {
+        "oms": "canceled",
+        "merge": 200000,
+        "ledger": [
+          200000,
+          880080200
+        ]
+      }
+    ]
+  },
+  {
+    "name": "fee-currency",
+    "inputCount": 16,
+    "retained": 2,
+    "retainedIds": [
+      "s",
+      "f"
+    ],
+    "checks": 22,
+    "outcome": "internal-difference",
+    "first": {
+      "event": "f",
+      "stage": "ledger",
+      "left": [
+        99000,
+        940100000
+      ],
+      "right": [
+        100000,
+        940099990
+      ]
+    },
+    "endDiff": true,
+    "end": [
+      {
+        "oms": "canceled",
+        "merge": 100000,
+        "ledger": [
+          99000,
+          940100000
+        ]
+      },
+      {
+        "oms": "canceled",
+        "merge": 100000,
+        "ledger": [
+          100000,
+          940099990
+        ]
+      }
+    ]
+  },
+  {
+    "name": "temporary-regression",
+    "inputCount": 16,
+    "retained": 3,
+    "retainedIds": [
+      "s",
+      "c",
+      "late"
+    ],
+    "checks": 31,
+    "outcome": "internal-difference",
+    "first": {
+      "event": "late",
+      "stage": "oms",
+      "left": "canceled",
+      "right": "live"
+    },
+    "endDiff": false,
+    "end": [
+      {
+        "oms": "canceled",
+        "merge": 0,
+        "ledger": [
+          0,
+          1000000000
+        ]
+      },
+      {
+        "oms": "canceled",
+        "merge": 0,
+        "ledger": [
+          0,
+          1000000000
+        ]
+      }
+    ]
+  },
+  {
+    "name": "same-input",
+    "inputCount": 24,
+    "retained": null,
+    "retainedIds": null,
+    "checks": null,
+    "outcome": "equal",
+    "first": null,
+    "endDiff": false,
+    "end": [
+      {
+        "oms": "canceled",
+        "merge": 100000,
+        "ledger": [
+          100000,
+          940040100
+        ]
+      },
+      {
+        "oms": "canceled",
+        "merge": 100000,
+        "ledger": [
+          100000,
+          940040100
+        ]
+      }
+    ]
+  },
+  {
+    "name": "different-execution",
+    "inputCount": 16,
+    "retained": null,
+    "retainedIds": null,
+    "checks": null,
+    "outcome": "different-input",
+    "first": {
+      "event": "f",
+      "stage": "input",
+      "left": {
+        "id": "f",
+        "type": "fill",
+        "order": "O1",
+        "trade": "T1",
+        "feed": "ws",
+        "qtySats": 100000,
+        "costMicro": 59900000,
+        "feeCcy": "USDT",
+        "feeUnits": 59900,
+        "requires": [
+          "s"
+        ]
+      },
+      "right": {
+        "id": "f",
+        "type": "fill",
+        "order": "O1",
+        "trade": "T1",
+        "feed": "ws",
+        "qtySats": 100000,
+        "costMicro": 59910000,
+        "feeCcy": "USDT",
+        "feeUnits": 59900,
+        "requires": [
+          "s"
+        ]
+      }
+    },
+    "endDiff": true,
+    "end": [
+      {
+        "oms": "canceled",
+        "merge": 100000,
+        "ledger": [
+          100000,
+          940040100
+        ]
+      },
+      {
+        "oms": "canceled",
+        "merge": 100000,
+        "ledger": [
+          100000,
+          940030100
+        ]
+      }
+    ]
+  },
+  {
+    "name": "missing-capture",
+    "inputCount": 12,
+    "retained": null,
+    "retainedIds": null,
+    "checks": null,
+    "outcome": "insufficient-evidence",
+    "first": null,
+    "endDiff": null
+  }
+]

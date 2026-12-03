@@ -1,0 +1,50 @@
+{
+  "trace": {
+    "schema": "okx-diff-demo/1",
+    "complete": true,
+    "variant": "key-by-feed",
+    "events": [
+      {
+        "id": "s",
+        "type": "submit",
+        "order": "O1",
+        "requires": []
+      },
+      {
+        "id": "f",
+        "type": "fill",
+        "order": "O1",
+        "trade": "T1",
+        "feed": "ws",
+        "qtySats": 100000,
+        "costMicro": 59900000,
+        "feeCcy": "USDT",
+        "feeUnits": 59900,
+        "requires": [
+          "s"
+        ]
+      },
+      {
+        "id": "r",
+        "type": "fill",
+        "order": "O1",
+        "trade": "T1",
+        "feed": "rest",
+        "qtySats": 100000,
+        "costMicro": 59900000,
+        "feeCcy": "USDT",
+        "feeUnits": 59900,
+        "requires": [
+          "s"
+        ]
+      }
+    ]
+  },
+  "hash": "83bbe02e36e01a88f2eeefc667df505c399b572c382ff68f9592f17de4729347",
+  "signature": {
+    "event": "r",
+    "stage": "merge",
+    "left": 100000,
+    "right": 200000
+  }
+}

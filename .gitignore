@@ -1,0 +1,21 @@
+# Python / virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Runtime artifacts, secrets, local state
+.env
+.env.*
+runtime/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+experiments/replay-diff/out/

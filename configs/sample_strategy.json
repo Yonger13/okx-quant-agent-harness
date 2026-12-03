@@ -1,0 +1,25 @@
+{
+  "schema": "strategy/1",
+  "hypothesis": "在放量时才接受 20 根高点突破信号，并加入 4 根冷却期与 1.5% 止损以降低震荡换手",
+  "instrument": "BTC-USDT",
+  "bar": "15m",
+  "enter": [
+    "and",
+    ["gt", "close", ["lag", ["max", "high", 20], 1]],
+    ["gt", "volume", ["lag", ["mean", "volume", 20], 1]]
+  ],
+  "exit": [
+    "lt",
+    "close",
+    ["lag", ["mean", "close", 10], 1]
+  ],
+  "target_bps": 1000,
+  "cooldown_bars": 4,
+  "stop_loss_bps": 150,
+  "execution_policy": {
+    "limit_offset_ticks": 1,
+    "order_ttl_bars": 2,
+    "rebalance_deadband_bps": 50,
+    "min_order_notional": "10"
+  }
+}
