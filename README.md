@@ -1,5 +1,7 @@
 # OKX Quant Agent Harness
 
+[![Offline CI](https://github.com/Yonger13/okx-quant-agent-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/Yonger13/okx-quant-agent-harness/actions/workflows/ci.yml)
+
 面向 **AI 自主策略研究、确定性验证与模拟交易** 的量化运行框架（Python 3.12+）。
 
 项目同时服务于两个目标：
