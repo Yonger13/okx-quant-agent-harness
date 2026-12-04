@@ -10,6 +10,7 @@ from typing import Any, Protocol
 from pydantic import ValidationError
 
 from okxquant.compiler import CompilationError, compile_strategy_spec
+from okxquant.diagnostics import CheckpointCache, DiffOutcome, ExecutionTrace, diff_traces
 from okxquant.engine import BacktestConfig, BacktestEngine, run_cost_stress_suite
 from okxquant.harness.models import (
     TERMINAL_MISSION_STATUSES,
@@ -34,6 +35,14 @@ from okxquant.harness.tools import (
     build_default_registry,
 )
 from okxquant.market import ParquetDatasetStore
+from okxquant.memory import (
+    BehavioralFingerprint,
+    BranchScheduler,
+    check_hypothesis_rule_alignment,
+    compute_behavioral_similarity,
+    extract_behavioral_fingerprint,
+)
+from okxquant.replay import export_regression_pack, reduce_trace
 from okxquant.spec.dsl import StrategySpec
 from okxquant.storage.sqlite_store import SQLiteHarnessStore
 
@@ -77,16 +86,41 @@ class HarnessRunner:
         registry: ToolRegistry | None = None,
         dataset_store: ParquetDatasetStore | None = None,
         dataset_manifests: dict[str, Path] | None = None,
+        traces: dict[str, ExecutionTrace] | None = None,
     ) -> None:
         self._store = store
         self._registry = registry or build_default_registry()
         self._dataset_store = dataset_store
         self._dataset_manifests: dict[str, Path] = dict(dataset_manifests or {})
+        self._traces: dict[str, ExecutionTrace] = dict(traces or {})
+        self._anomalies: dict[str, dict[str, Any]] = {}
+        self._dev_fingerprints: dict[str, dict[str, BehavioralFingerprint]] = {}
+        self._checkpoint_cache = CheckpointCache()
+        self._branch_scheduler = BranchScheduler()
         self._backtest_engine = BacktestEngine()
 
     def register_dataset_manifest(self, dataset_id: str, manifest_path: str | Path) -> None:
         """Bind a published DatasetManifest path to a dataset_id for server-side loading."""
         self._dataset_manifests[dataset_id] = Path(manifest_path)
+
+    def register_trace(self, run_id: str, trace: ExecutionTrace) -> None:
+        """Register a recorded execution trace for read-only diagnose_diff calls."""
+        self._traces[run_id] = trace
+
+    def attach_suspected_anomaly(
+        self,
+        mission_id: str,
+        *,
+        left_run_id: str,
+        right_run_id: str,
+        description: str,
+    ) -> None:
+        """Surface an observed accounting/reconcile discrepancy into a mission's context."""
+        self._anomalies[mission_id] = {
+            "left_run_id": left_run_id,
+            "right_run_id": right_run_id,
+            "description": description,
+        }
 
     @property
     def registry(self) -> ToolRegistry:
@@ -222,7 +256,9 @@ class HarnessRunner:
         elif isinstance(validated_args, StressTestArgs):
             result = self._handle_stress_test(spec, validated_args, evidence_id)
         elif isinstance(validated_args, DiagnoseDiffArgs):
-            result, new_status = self._handle_diagnose_diff(validated_args, evidence_id)
+            result, new_status = self._handle_diagnose_diff(
+                mission_id, validated_args, evidence_id
+            )
         elif isinstance(validated_args, CompareArgs):
             result = self._handle_compare(mission_id, validated_args, evidence_id)
         elif isinstance(validated_args, FinishArgs):
@@ -266,8 +302,23 @@ class HarnessRunner:
             spec, status, usage = self._store.get_mission(mission_id)
             if status in TERMINAL_MISSION_STATUSES or status is MissionStatus.PAUSED:
                 break
-            context = {
+            versions_raw = self._store.list_strategy_versions(mission_id)
+            exps_raw = self._store.list_experiments(mission_id)
+            parsed_exps = [
+                {
+                    "experiment_id": e["experiment_id"],
+                    "version_id": e["version_id"],
+                    "window": e["window_label"],
+                    "status": e["status"],
+                    "metrics": json.loads(e["metrics_json"]),
+                }
+                for e in exps_raw
+            ]
+            guidance = self._branch_scheduler.analyze(versions_raw, parsed_exps)
+            calls_raw = self._store.list_tool_calls(mission_id)
+            context: dict[str, Any] = {
                 "mission_id": spec.mission_id,
+                "dataset_id": spec.splits.dataset_id,
                 "objective": spec.objective,
                 "status": status.value,
                 "budget_remaining": {
@@ -281,9 +332,22 @@ class HarnessRunner:
                         "parent_version_id": v["parent_version_id"],
                         "hypothesis": v["hypothesis"],
                     }
-                    for v in self._store.list_strategy_versions(mission_id)
+                    for v in versions_raw
+                ],
+                "experiments": parsed_exps,
+                "branch_guidance": guidance.model_dump(mode="json"),
+                "recent_observations": [
+                    {
+                        "seq": c["seq"],
+                        "tool": c["tool_name"],
+                        "status": c["status"],
+                        "evidence_id": c["evidence_id"],
+                    }
+                    for c in calls_raw[-8:]
                 ],
             }
+            if mission_id in self._anomalies:
+                context["suspected_engine_anomaly"] = self._anomalies[mission_id]
             action = adapter.next_action(context, mcp_tools)
             if action is None:
                 break
@@ -549,6 +613,14 @@ class HarnessRunner:
 
         usage.unique_candidates += 1
         version_id = f"{spec.mission_id}-V{usage.unique_candidates:02d}"
+        alignment_payload: dict[str, Any] | None = None
+        if dsl_spec.parent_version_id is not None:
+            parent_row = self._store.get_strategy_version(dsl_spec.parent_version_id)
+            if parent_row is not None and parent_row["mission_id"] == spec.mission_id:
+                parent_spec = StrategySpec.model_validate_json(parent_row["spec_json"])
+                alignment = check_hypothesis_rule_alignment(parent_spec, dsl_spec)
+                alignment_payload = alignment.model_dump(mode="json")
+
         self._store.register_strategy_version(
             mission_id=spec.mission_id,
             version_id=version_id,
@@ -559,17 +631,20 @@ class HarnessRunner:
             complexity_json=plan.complexity.model_dump_json(),
             warmup_bars=plan.warmup_bars,
         )
+        submit_payload: dict[str, Any] = {
+            "version_id": version_id,
+            "canonical_hash": plan.canonical_hash,
+            "reused_existing": False,
+            "warmup_bars": plan.warmup_bars,
+            "complexity": plan.complexity.model_dump(mode="json"),
+        }
+        if alignment_payload is not None:
+            submit_payload["hypothesis_alignment"] = alignment_payload
         return (
             ToolResult(
                 status=ToolStatus.OK,
                 evidence_id=evidence_id,
-                payload={
-                    "version_id": version_id,
-                    "canonical_hash": plan.canonical_hash,
-                    "reused_existing": False,
-                    "warmup_bars": plan.warmup_bars,
-                    "complexity": plan.complexity.model_dump(mode="json"),
-                },
+                payload=submit_payload,
             ),
             MissionStatus.RUNNING,
         )
@@ -684,20 +759,39 @@ class HarnessRunner:
             normalized_output_hash=bt.normalized_output_hash,
         )
 
+        behavioral_hint: dict[str, Any] | None = None
+        if args.window == "dev":
+            fp = extract_behavioral_fingerprint(args.version_id, bt)
+            mission_fps = self._dev_fingerprints.setdefault(spec.mission_id, {})
+            closest_sim = None
+            for other_vid, other_fp in mission_fps.items():
+                if other_vid == args.version_id:
+                    continue
+                sim = compute_behavioral_similarity(other_fp, fp)
+                if closest_sim is None or sim.combined_score > closest_sim.combined_score:
+                    closest_sim = sim
+            mission_fps[args.version_id] = fp
+            if closest_sim is not None:
+                behavioral_hint = closest_sim.model_dump(mode="json")
+
+        bt_payload: dict[str, Any] = {
+            "experiment_id": exp_id,
+            "version_id": args.version_id,
+            "window": args.window,
+            "status": exp_status,
+            "quarantined": quarantined,
+            "metrics": bt.metrics.model_dump(mode="json"),
+            "ledger_state_hash": bt.ledger_state_hash,
+            "normalized_output_hash": bt.normalized_output_hash,
+        }
+        if behavioral_hint is not None:
+            bt_payload["behavioral_similarity"] = behavioral_hint
+
         return (
             ToolResult(
                 status=ToolStatus.OK,
                 evidence_id=evidence_id,
-                payload={
-                    "experiment_id": exp_id,
-                    "version_id": args.version_id,
-                    "window": args.window,
-                    "status": exp_status,
-                    "quarantined": quarantined,
-                    "metrics": bt.metrics.model_dump(mode="json"),
-                    "ledger_state_hash": bt.ledger_state_hash,
-                    "normalized_output_hash": bt.normalized_output_hash,
-                },
+                payload=bt_payload,
             ),
             next_status,
         )
@@ -792,22 +886,84 @@ class HarnessRunner:
 
     def _handle_diagnose_diff(
         self,
+        mission_id: str,
         args: DiagnoseDiffArgs,
         evidence_id: str,
     ) -> tuple[ToolResult, MissionStatus]:
+        # Clear pending anomaly notice once investigated
+        self._anomalies.pop(mission_id, None)
+
+        trace = self._traces.get(args.right_run_id) or self._traces.get(args.left_run_id)
+        if trace is None:
+            return (
+                ToolResult(
+                    status=ToolStatus.OK,
+                    evidence_id=evidence_id,
+                    payload={
+                        "left_run_id": args.left_run_id,
+                        "right_run_id": args.right_run_id,
+                        "suspected_issue": args.suspected_issue,
+                        "quarantined": True,
+                        "action_allowed": "quarantine_and_review",
+                    },
+                ),
+                MissionStatus.BLOCKED_BY_ENGINE,
+            )
+
+        report = diff_traces(trace, checkpoint_cache=self._checkpoint_cache)
+        if report.outcome is DiffOutcome.INTERNAL_DIFFERENCE and report.first is not None:
+            reduction = reduce_trace(
+                trace,
+                report.first,
+                checkpoint_cache=self._checkpoint_cache,
+            )
+            pack = export_regression_pack(reduction, report.first)
+            return (
+                ToolResult(
+                    status=ToolStatus.OK,
+                    evidence_id=evidence_id,
+                    payload={
+                        "outcome": report.outcome.value,
+                        "first_stage": report.first.stage.value,
+                        "first_event": report.first.event_id,
+                        "end_diff": report.end_diff,
+                        "retained_event_ids": list(reduction.retained_event_ids),
+                        "regression_pack_sha256": pack.trace_sha256,
+                        "quarantined": True,
+                        "action_allowed": "quarantine_and_review",
+                    },
+                ),
+                MissionStatus.BLOCKED_BY_ENGINE,
+            )
+
+        if report.outcome is DiffOutcome.INSUFFICIENT_EVIDENCE:
+            return (
+                ToolResult(
+                    status=ToolStatus.OK,
+                    evidence_id=evidence_id,
+                    payload={
+                        "outcome": report.outcome.value,
+                        "missing_evidence_notes": list(report.missing_evidence_notes),
+                        "quarantined": False,
+                        "action_allowed": "collect_complete_capture",
+                    },
+                ),
+                MissionStatus.RUNNING,
+            )
+
         return (
             ToolResult(
                 status=ToolStatus.OK,
                 evidence_id=evidence_id,
                 payload={
-                    "left_run_id": args.left_run_id,
-                    "right_run_id": args.right_run_id,
-                    "suspected_issue": args.suspected_issue,
-                    "quarantined": True,
-                    "action_allowed": "quarantine_and_review",
+                    "outcome": report.outcome.value,
+                    "first_stage": report.first.stage.value if report.first else None,
+                    "end_diff": report.end_diff,
+                    "quarantined": False,
+                    "action_allowed": "continue_strategy_research",
                 },
             ),
-            MissionStatus.BLOCKED_BY_ENGINE,
+            MissionStatus.RUNNING,
         )
 
     def _handle_compare(

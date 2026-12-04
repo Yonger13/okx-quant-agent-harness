@@ -1,4 +1,4 @@
-"""CLI entrypoint (`okxq`) for v0.1 market backfill, deterministic backtest, and harness demos."""
+"""CLI entrypoint (`okxq`) covering research, backtest, Paper soak, diagnostics, MCP, and UI."""
 
 from __future__ import annotations
 
@@ -10,7 +10,17 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import uvicorn
+
+from okxquant.benchmarks import run_all_benchmarks, run_paper_24h_soak_benchmark
 from okxquant.compiler import CompilationError, compile_strategy_spec
+from okxquant.diagnostics import (
+    CheckpointCache,
+    DiffOutcome,
+    ExecutionTrace,
+    RegressionPack,
+    diff_traces,
+)
 from okxquant.domain import BarInterval, FillEvent, Side
 from okxquant.engine import (
     BacktestConfig,
@@ -36,6 +46,8 @@ from okxquant.market import (
     default_btc_usdt_spec,
     generate_synthetic_candles,
 )
+from okxquant.mcp import HarnessMcpServer
+from okxquant.replay import export_regression_pack, reduce_trace, replay_regression_pack
 from okxquant.spec import StrategySpec
 from okxquant.storage import SQLiteHarnessStore
 from okxquant.strategy import (
@@ -44,6 +56,7 @@ from okxquant.strategy import (
     NoTradeBaselineStrategy,
     Strategy,
 )
+from okxquant.ui import create_app
 
 
 def _cmd_validate_dsl(path: str) -> int:
@@ -195,6 +208,98 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_diff(args: argparse.Namespace) -> int:
+    trace = ExecutionTrace.model_validate_json(Path(args.trace).read_text(encoding="utf-8"))
+    report = diff_traces(trace, candidate_variant=args.candidate_variant)
+    print(report.model_dump_json(indent=2))
+    return 0
+
+
+def _cmd_reduce(args: argparse.Namespace) -> int:
+    trace = ExecutionTrace.model_validate_json(Path(args.trace).read_text(encoding="utf-8"))
+    report = diff_traces(trace, candidate_variant=args.candidate_variant)
+    if report.outcome is not DiffOutcome.INTERNAL_DIFFERENCE or report.first is None:
+        print(
+            f"No reducible internal difference found (outcome={report.outcome.value})",
+            file=sys.stderr,
+        )
+        return 1
+    cache = CheckpointCache() if not args.no_cache else None
+    reduction = reduce_trace(
+        trace,
+        report.first,
+        candidate_variant=args.candidate_variant,
+        preserve_end_equal=args.preserve_end_equal,
+        checkpoint_cache=cache,
+    )
+    pack = export_regression_pack(
+        reduction,
+        report.first,
+        candidate_variant=args.candidate_variant,
+        output_path=args.output,
+    )
+    print(
+        json.dumps(
+            {
+                "output_path": args.output,
+                "original_events": reduction.original_event_count,
+                "retained_events": reduction.retained_event_count,
+                "retained_ids": list(reduction.retained_event_ids),
+                "irreducible": reduction.irreducible,
+                "trials": reduction.trials,
+                "skipped_invalid_candidates": reduction.skipped_invalid_candidates,
+                "total_replayed_events": reduction.total_replayed_events,
+                "cache_hits": reduction.cache_hits,
+                "trace_sha256": pack.trace_sha256,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def _cmd_replay_case(args: argparse.Namespace) -> int:
+    pack = RegressionPack.model_validate_json(Path(args.pack).read_text(encoding="utf-8"))
+    rep = replay_regression_pack(pack)
+    print(rep.model_dump_json(indent=2))
+    return 0
+
+
+def _cmd_paper_soak() -> int:
+    report = run_paper_24h_soak_benchmark()
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_benchmark(args: argparse.Namespace) -> int:
+    report = run_all_benchmarks(search_missions=args.missions, search_seeds=args.seeds)
+    text = report.model_dump_json(indent=2)
+    if args.output:
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return 0
+
+
+def _cmd_mcp_serve(args: argparse.Namespace) -> int:
+    store = SQLiteHarnessStore(args.db)
+    runner = HarnessRunner(store)
+    server = HarnessMcpServer(runner, mission_id=args.mission_id)
+    try:
+        server.serve_stdio()
+    finally:
+        store.close()
+    return 0
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    app = create_app(args.db)
+    uvicorn.run(app, host=args.host, port=args.port)
+    return 0
+
+
 def _cmd_demo_ledger() -> int:
     ledger_usdt = Ledger({"USDT": "1000"})
     ledger_usdt.reserve_for_order(ord_id="O1", ccy="USDT", amount="60.06", ts_ms=1_000)
@@ -340,7 +445,7 @@ def _cmd_demo_harness() -> int:
                     args={
                         "dataset_id": "okx_btc_15m_demo_v1",
                         "instrument": "BTC-USDT",
-                        "end_ms": start_ms + 220 * step,  # Crosses sealed holdout -> blocked!
+                        "end_ms": start_ms + 220 * step,
                     },
                     reason="Attempt out-of-bounds read into sealed holdout",
                 ),
@@ -434,7 +539,7 @@ def _cmd_export_mcp_tools() -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="okxq",
-        description="OKX Quant Agent Harness CLI (v0.1).",
+        description="OKX Quant Agent Harness CLI (v0.2).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -476,6 +581,36 @@ def main(argv: list[str] | None = None) -> int:
         help="Also run 10-bar future price perturbation check.",
     )
 
+    p_diff = sub.add_parser("diff", help="Compare reference vs candidate execution trace.")
+    p_diff.add_argument("trace", help="Path to ExecutionTrace JSON.")
+    p_diff.add_argument("--candidate-variant", default=None)
+
+    p_red = sub.add_parser("reduce", help="Delta-debug trace and export regression pack.")
+    p_red.add_argument("trace", help="Path to ExecutionTrace JSON.")
+    p_red.add_argument("--output", required=True, help="Output RegressionPack JSON path.")
+    p_red.add_argument("--candidate-variant", default=None)
+    p_red.add_argument("--preserve-end-equal", action="store_true")
+    p_red.add_argument("--no-cache", action="store_true")
+
+    p_rep = sub.add_parser("replay-case", help="Offline verify and replay a RegressionPack JSON.")
+    p_rep.add_argument("pack", help="Path to RegressionPack JSON.")
+
+    sub.add_parser("paper-soak", help="Run 24h (1,440 1m bars) Paper soak + 3 disconnects drill.")
+
+    p_bench = sub.add_parser("benchmark", help="Run full Section 05/14/16 ablation benchmarks.")
+    p_bench.add_argument("--missions", type=int, default=10)
+    p_bench.add_argument("--seeds", type=int, default=3)
+    p_bench.add_argument("--output", default=None, help="Optional output JSON report path.")
+
+    p_mcp = sub.add_parser("mcp-serve", help="Run stdio JSON-RPC 2.0 MCP server for a mission.")
+    p_mcp.add_argument("--db", required=True, help="SQLite harness DB path.")
+    p_mcp.add_argument("--mission-id", required=True, help="Active mission ID.")
+
+    p_ui = sub.add_parser("ui", help="Start read-only FastAPI workbench (localhost only).")
+    p_ui.add_argument("--db", required=True, help="SQLite harness DB path.")
+    p_ui.add_argument("--host", default="127.0.0.1")
+    p_ui.add_argument("--port", type=int, default=8765)
+
     sub.add_parser("demo-ledger", help="Run Section 11 exact Decimal ledger verification.")
     sub.add_parser("demo-harness", help="Run end-to-end offline Harness + backtest demonstration.")
     sub.add_parser("export-mcp-tools", help="Print MCP-compatible Research tool JSON schemas.")
@@ -487,6 +622,20 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_data_fetch(args)
     if args.command == "backtest":
         return _cmd_backtest(args)
+    if args.command == "diff":
+        return _cmd_diff(args)
+    if args.command == "reduce":
+        return _cmd_reduce(args)
+    if args.command == "replay-case":
+        return _cmd_replay_case(args)
+    if args.command == "paper-soak":
+        return _cmd_paper_soak()
+    if args.command == "benchmark":
+        return _cmd_benchmark(args)
+    if args.command == "mcp-serve":
+        return _cmd_mcp_serve(args)
+    if args.command == "ui":
+        return _cmd_ui(args)
     if args.command == "demo-ledger":
         return _cmd_demo_ledger()
     if args.command == "demo-harness":

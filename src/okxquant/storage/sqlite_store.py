@@ -121,6 +121,17 @@ class SQLiteHarnessStore:
                     version_id TEXT NOT NULL,
                     locked_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS llm_calls (
+                    call_id TEXT PRIMARY KEY,
+                    mission_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    prompt_template_hash TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -432,3 +443,47 @@ class SQLiteHarnessStore:
             (mission_id,),
         ).fetchone()
         return row is not None
+
+    def list_missions(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM missions ORDER BY created_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_llm_call(
+        self,
+        *,
+        call_id: str,
+        mission_id: str,
+        role: str,
+        provider: str,
+        model_name: str,
+        prompt_template_hash: str,
+        payload_json: str,
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO llm_calls (
+                    call_id, mission_id, role, provider, model_name,
+                    prompt_template_hash, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    call_id,
+                    mission_id,
+                    role,
+                    provider,
+                    model_name,
+                    prompt_template_hash,
+                    payload_json,
+                    _utc_now(),
+                ),
+            )
+
+    def list_llm_calls(self, mission_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM llm_calls WHERE mission_id = ? ORDER BY rowid ASC",
+            (mission_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]

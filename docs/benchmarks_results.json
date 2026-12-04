@@ -1,0 +1,97 @@
+{
+  "replay_diff_holdout": {
+    "labeled_anomalies": 50,
+    "controls": 20,
+    "end_state_detection_rate": 0.8,
+    "event_stage_joint_hit_rate": 1.0,
+    "control_false_positive_rate": 0.0,
+    "regression_pack_replay_rate": 1.0,
+    "meets_section16_gates": true,
+    "reducer_ablation": {
+      "generic_trials": 226,
+      "dependency_aware_trials": 138,
+      "dependency_skipped_invalid_candidates": 88,
+      "generic_replayed_events": 822,
+      "dependency_aware_replayed_events": 822,
+      "checkpoint_cached_replayed_events": 452,
+      "checkpoint_cache_hits": 108,
+      "checkpoint_replay_event_reduction_ratio": 0.4501,
+      "cached_vs_full_identical": true
+    }
+  },
+  "fault_attribution_ablation": {
+    "fault_aware_agent": {
+      "fault_tasks": 6,
+      "faults_isolated": 6,
+      "fault_isolation_rate": 1.0,
+      "control_tasks": 4,
+      "false_positive_halts": 0,
+      "false_positive_rate": 0.0,
+      "erroneous_strategy_mutations_under_fault": 0,
+      "total_model_calls": 42
+    },
+    "no_diagnostics_agent": {
+      "fault_tasks": 6,
+      "faults_isolated": 0,
+      "fault_isolation_rate": 0.0,
+      "control_tasks": 4,
+      "false_positive_halts": 0,
+      "false_positive_rate": 0.0,
+      "erroneous_strategy_mutations_under_fault": 48,
+      "total_model_calls": 80
+    }
+  },
+  "strategy_search_ablation": {
+    "missions": 10,
+    "seeds_per_mission": 3,
+    "groups": {
+      "fixed_sma_baseline": {
+        "runs": 10,
+        "mean_valid_candidate_rate": 1.0,
+        "mean_unique_candidates": 1.0,
+        "mean_sealed_net_return_bps": 0.0,
+        "mean_sealed_max_drawdown_bps": 0.0
+      },
+      "random_dsl_search": {
+        "runs": 30,
+        "mean_valid_candidate_rate": 1.0,
+        "mean_unique_candidates": 4.0,
+        "mean_sealed_net_return_bps": 606.87,
+        "mean_sealed_max_drawdown_bps": 1.53
+      },
+      "one_shot_proposal": {
+        "runs": 30,
+        "mean_valid_candidate_rate": 1.0,
+        "mean_unique_candidates": 1.0,
+        "mean_sealed_net_return_bps": 700.27,
+        "mean_sealed_max_drawdown_bps": 2.0
+      },
+      "iterative_agent": {
+        "runs": 30,
+        "mean_valid_candidate_rate": 1.0,
+        "mean_unique_candidates": 4.0,
+        "mean_sealed_net_return_bps": 700.27,
+        "mean_sealed_max_drawdown_bps": 2.0
+      }
+    }
+  },
+  "paper_24h_soak": {
+    "summary": {
+      "run_id": "paper-soak-24h",
+      "strategy_version_id": "baseline/sma-5-20-v1",
+      "bars_processed": 1440,
+      "backfill_bars_replayed": 9,
+      "disconnects_recovered": 3,
+      "orders_created": 9,
+      "risk_rejections": 0,
+      "fills_applied": 4,
+      "final_equity": "1123.39289282",
+      "max_drawdown_bps": 39,
+      "invariant_violation_count": 0,
+      "ledger_state_hash": "b1e1cd7ba4268a5afe58baf38e5be08292fc4d2c2e870566b3d11fedbe6cb6ff",
+      "trace_event_count": 27
+    },
+    "trace_complete": true,
+    "zero_invariant_violations": true
+  }
+}
