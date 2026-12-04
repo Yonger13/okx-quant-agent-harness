@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 from decimal import Decimal
 from enum import StrEnum
@@ -13,7 +14,7 @@ from okxquant.domain.types import ZERO, StrictDecimal
 from okxquant.execution.okx_demo.adapter import OkxDemoAdapter
 from okxquant.ledger import Ledger
 from okxquant.oms import OrderManager, VenueOrderState
-from okxquant.risk import RiskEngine
+from okxquant.risk import HaltSource, RiskEngine
 
 OKX_STATE_MAP: dict[str, VenueOrderState] = {
     "live": VenueOrderState.LIVE,
@@ -52,6 +53,7 @@ class ReconciliationReport(BaseModel):
     unknown_orders_remaining: int = Field(ge=0)
     fills_merged: int = Field(ge=0)
     balance_diffs: tuple[BalanceDiff, ...] = Field(default=())
+    active_halt_ids: tuple[str, ...] = Field(default=())
     notes: tuple[str, ...] = Field(default=())
 
 
@@ -80,8 +82,14 @@ class Reconciler:
         buffered_ws_orders: Sequence[dict[str, Any]] = (),
         now_ms: int = 0,
     ) -> ReconciliationReport:
-        """Pause entries, resolve unknown orders, merge REST+WS fills/orders, and check balance."""
-        self._risk.halt("RECONCILIATION_IN_PROGRESS")
+        """Pause entries with a scoped reconcile halt, merge WS+REST, and clear ONLY own halt."""
+        reconcile_instance = f"rec-{uuid.uuid4().hex[:10]}"
+        self._risk.halt(
+            "RECONCILIATION_IN_PROGRESS",
+            source=HaltSource.RECONCILER,
+            instance_id=reconcile_instance,
+            ts_ms=now_ms,
+        )
         notes: list[str] = []
 
         # 1. Resolve any RESPONSE_UNKNOWN / SENDING orders via query-before-decide
@@ -187,11 +195,22 @@ class Reconciler:
 
         enabled = False
         if status is ReconcileStatus.CONVERGED and not self._ledger.check_invariants():
-            self._risk.reset_halt(
-                operator="reconciler", reason="Clean startup/reconnect convergence"
+            # R01 fix: ONLY clear THIS reconcile instance; preserve manual & breaker halts!
+            self._risk.clear_halt(
+                source=HaltSource.RECONCILER,
+                instance_id=reconcile_instance,
+                operator="reconciler",
+                reason="Clean startup/reconnect convergence",
+                ts_ms=now_ms,
             )
-            enabled = True
-            notes.append("Reconciliation converged cleanly; new-order gate re-opened.")
+            enabled = not self._risk.is_halted
+            if enabled:
+                notes.append("Reconciliation converged cleanly; new-order gate re-opened.")
+            else:
+                notes.append(
+                    "Reconciliation converged, but other active halt reasons remain: "
+                    f"{self._risk.halt_reason}"
+                )
 
         return ReconciliationReport(
             status=status,
@@ -200,5 +219,6 @@ class Reconciler:
             unknown_orders_remaining=unknown_remaining,
             fills_merged=fills_merged,
             balance_diffs=tuple(balance_diffs),
+            active_halt_ids=tuple(h.halt_id for h in self._risk.active_halts),
             notes=tuple(notes),
         )

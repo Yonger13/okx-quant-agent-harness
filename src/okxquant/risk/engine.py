@@ -1,10 +1,11 @@
-"""Pre-trade risk chain following Section 11 exact ordering and boundary rules."""
+"""Pre-trade risk chain following Section 11 exact ordering, boundaries, and multi-source halts."""
 
 from __future__ import annotations
 
 from collections import deque
 from decimal import Decimal
 from enum import StrEnum
+from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -19,6 +20,55 @@ from okxquant.ledger import Ledger
 from okxquant.market.live import MarketHealth
 
 BPS_SCALE = Decimal("10000")
+
+
+class HaltSource(StrEnum):
+    """Distinct halt sources; clearing one source can NEVER clear another (fixes R01)."""
+
+    MANUAL = "manual"
+    RECONCILER = "reconciler"
+    DRAWDOWN_BREAKER = "drawdown_breaker"
+    REJECTION_BREAKER = "rejection_breaker"
+    OMS_CONFLICT = "oms_conflict"
+    STORAGE_ERROR = "storage_error"
+
+
+class HaltRecord(BaseModel):
+    """Auditable persisted halt entry scoped by (source, instance_id)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    halt_id: str = Field(min_length=1)
+    account_id: str = "default"
+    env: str = "paper"
+    source: HaltSource
+    instance_id: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+    created_at_ms: int = Field(default=0, ge=0)
+    cleared_at_ms: int | None = None
+    cleared_by: str | None = None
+    clear_note: str | None = None
+
+    @property
+    def is_active(self) -> bool:
+        return self.cleared_at_ms is None
+
+
+class HaltStore(Protocol):
+    """Persistence contract allowing OrderManager/SQLite to store & reload active halts."""
+
+    def persist_halt(self, record: HaltRecord) -> None: ...
+
+    def clear_persisted_halt(
+        self,
+        *,
+        halt_id: str,
+        cleared_at_ms: int,
+        cleared_by: str,
+        clear_note: str,
+    ) -> bool: ...
+
+    def load_active_halts(self) -> list[HaltRecord]: ...
 
 
 class RiskReasonCode(StrEnum):
@@ -70,54 +120,159 @@ class RiskDecision(BaseModel):
     peak_equity_quote: StrictDecimal
     drawdown_bps: int = Field(ge=0)
     halted: bool
+    active_halt_ids: tuple[str, ...] = Field(default=())
 
 
 class RiskEngine:
-    """Stateful pre-trade risk guard enforcing Section 11 exact boundaries.
+    """Stateful pre-trade risk guard enforcing Section 11 exact boundaries and scoped halts.
 
-    Boundary conventions (Section 11):
-    - Order notional & single-instrument exposure: ``<=`` limit is ALLOWED, ``>`` is REJECTED.
-    - Runtime drawdown: ``>=`` max_drawdown_bps TRIPS the halt breaker immediately.
+    R01 guarantee:
+    - Each halt carries a distinct ``(source, instance_id)``.
+    - Clearing a reconcile halt NEVER clears a manual emergency stop or drawdown breaker.
+    - New orders remain blocked until EVERY active halt reason is explicitly cleared.
     """
 
-    def __init__(self, config: RiskConfig, *, initial_equity: Decimal) -> None:
+    def __init__(
+        self,
+        config: RiskConfig,
+        *,
+        initial_equity: Decimal,
+        halt_store: HaltStore | None = None,
+        account_id: str = "default",
+        env: str = "paper",
+    ) -> None:
         self._cfg = config
         self._peak_equity = initial_equity
-        self._halted = False
-        self._halt_reason = ""
+        self._halt_store = halt_store
+        self._account_id = account_id
+        self._env = env
+        self._active_halts: dict[str, HaltRecord] = {}
         self._consecutive_rejections = 0
         self._req_timestamps: deque[int] = deque()
 
+        if self._halt_store is not None:
+            for rec in self._halt_store.load_active_halts():
+                self._active_halts[rec.halt_id] = rec
+
     @property
     def is_halted(self) -> bool:
-        return self._halted
+        return len(self._active_halts) > 0
+
+    @property
+    def active_halts(self) -> tuple[HaltRecord, ...]:
+        return tuple(sorted(self._active_halts.values(), key=lambda h: h.halt_id))
 
     @property
     def halt_reason(self) -> str:
-        return self._halt_reason
+        if not self._active_halts:
+            return ""
+        return "; ".join(f"{h.halt_id}: {h.reason}" for h in self.active_halts)
 
     @property
     def peak_equity(self) -> Decimal:
         return self._peak_equity
 
-    def halt(self, reason: str) -> None:
-        """Close new-order gate immediately (queries, cancels, and reconcile remain allowed)."""
-        self._halted = True
-        self._halt_reason = reason
+    def halt(
+        self,
+        reason: str,
+        *,
+        source: HaltSource = HaltSource.MANUAL,
+        instance_id: str = "default",
+        ts_ms: int = 0,
+    ) -> str:
+        """Add an active scoped halt without overwriting halts from other sources."""
+        halt_id = f"{source.value}:{instance_id}"
+        record = HaltRecord(
+            halt_id=halt_id,
+            account_id=self._account_id,
+            env=self._env,
+            source=source,
+            instance_id=instance_id,
+            reason=reason,
+            created_at_ms=ts_ms,
+        )
+        self._active_halts[halt_id] = record
+        if self._halt_store is not None:
+            self._halt_store.persist_halt(record)
+        return halt_id
 
-    def reset_halt(self, *, operator: str, reason: str) -> None:
-        """Explicit manual reset after verifying recovery evidence."""
+    def clear_halt(
+        self,
+        *,
+        source: HaltSource,
+        instance_id: str = "default",
+        operator: str,
+        reason: str,
+        ts_ms: int = 0,
+    ) -> bool:
+        """Clear ONLY the exact matching ``(source, instance_id)`` halt."""
+        if not operator.strip() or not reason.strip():
+            raise ValueError("Operator identity and clear reason are required")
+        halt_id = f"{source.value}:{instance_id}"
+        if halt_id not in self._active_halts:
+            return False
+        del self._active_halts[halt_id]
+        if source is HaltSource.REJECTION_BREAKER:
+            self._consecutive_rejections = 0
+        if self._halt_store is not None:
+            self._halt_store.clear_persisted_halt(
+                halt_id=halt_id,
+                cleared_at_ms=max(1, ts_ms),
+                cleared_by=operator,
+                clear_note=reason,
+            )
+        return True
+
+    def reset_halt(
+        self,
+        *,
+        operator: str,
+        reason: str,
+        source: HaltSource | None = None,
+        instance_id: str | None = None,
+        ts_ms: int = 0,
+    ) -> None:
+        """Explicit operator reset for a specific halt or all operator-clearable halts."""
         if not operator.strip() or not reason.strip():
             raise ValueError("Operator identity and reset reason are required")
-        self._halted = False
-        self._halt_reason = ""
+        if source is not None:
+            self.clear_halt(
+                source=source,
+                instance_id=instance_id or "default",
+                operator=operator,
+                reason=reason,
+                ts_ms=ts_ms,
+            )
+            return
+        # Clear operator-clearable halts only (manual, drawdown, rejection)
+        clearable = [
+            h
+            for h in list(self._active_halts.values())
+            if h.source
+            in {
+                HaltSource.MANUAL,
+                HaltSource.DRAWDOWN_BREAKER,
+                HaltSource.REJECTION_BREAKER,
+            }
+        ]
+        for h in clearable:
+            self.clear_halt(
+                source=h.source,
+                instance_id=h.instance_id,
+                operator=operator,
+                reason=reason,
+                ts_ms=ts_ms,
+            )
         self._consecutive_rejections = 0
 
-    def record_venue_rejection(self) -> None:
+    def record_venue_rejection(self, *, ts_ms: int = 0) -> None:
         self._consecutive_rejections += 1
         if self._consecutive_rejections >= self._cfg.max_consecutive_rejections:
             self.halt(
-                f"Consecutive rejections reached {self._consecutive_rejections}"
+                f"Consecutive rejections reached {self._consecutive_rejections}",
+                source=HaltSource.REJECTION_BREAKER,
+                instance_id="default",
+                ts_ms=ts_ms,
             )
 
     def record_venue_accepted(self) -> None:
@@ -158,11 +313,11 @@ class RiskEngine:
             else 0
         )
 
-        # 1. Emergency halt check
-        if self._halted:
+        # 1. Multi-source halt check (blocks until ALL active halts are cleared)
+        if self.is_halted:
             return self._deny(
                 RiskReasonCode.EMERGENCY_HALTED,
-                f"Risk engine halted: {self._halt_reason}",
+                f"Risk engine halted: {self.halt_reason}",
                 equity=equity,
                 dd_bps=dd_bps,
             )
@@ -178,7 +333,7 @@ class RiskEngine:
         if instrument.inst_type is not InstrumentType.SPOT:
             return self._deny(
                 RiskReasonCode.INSTRUMENT_NOT_SPOT,
-                f"Only SPOT is allowed in v0.2, got {instrument.inst_type.value}",
+                f"Only SPOT is allowed in v0.3, got {instrument.inst_type.value}",
                 equity=equity,
                 dd_bps=dd_bps,
             )
@@ -208,18 +363,28 @@ class RiskEngine:
 
         # 4. Drawdown & frequency circuit breakers (exact >= triggers drawdown halt)
         if dd_bps >= self._cfg.max_drawdown_bps:
-            self.halt(f"Drawdown {dd_bps}bps >= halt threshold {self._cfg.max_drawdown_bps}bps")
+            self.halt(
+                f"Drawdown {dd_bps}bps >= halt threshold {self._cfg.max_drawdown_bps}bps",
+                source=HaltSource.DRAWDOWN_BREAKER,
+                instance_id="default",
+                ts_ms=now_ms,
+            )
             return self._deny(
                 RiskReasonCode.DRAWDOWN_LIMIT_TRIPPED,
-                self._halt_reason,
+                self.halt_reason,
                 equity=equity,
                 dd_bps=dd_bps,
             )
         if self._consecutive_rejections >= self._cfg.max_consecutive_rejections:
-            self.halt(f"Consecutive rejections {self._consecutive_rejections} hit limit")
+            self.halt(
+                f"Consecutive rejections {self._consecutive_rejections} hit limit",
+                source=HaltSource.REJECTION_BREAKER,
+                instance_id="default",
+                ts_ms=now_ms,
+            )
             return self._deny(
                 RiskReasonCode.CONSECUTIVE_REJECTIONS_TRIPPED,
-                self._halt_reason,
+                self.halt_reason,
                 equity=equity,
                 dd_bps=dd_bps,
             )
@@ -316,7 +481,8 @@ class RiskEngine:
             equity_quote=equity,
             peak_equity_quote=self._peak_equity,
             drawdown_bps=dd_bps,
-            halted=self._halted,
+            halted=self.is_halted,
+            active_halt_ids=tuple(h.halt_id for h in self.active_halts),
         )
 
     def _deny(
@@ -334,5 +500,6 @@ class RiskEngine:
             equity_quote=equity,
             peak_equity_quote=self._peak_equity,
             drawdown_bps=dd_bps,
-            halted=self._halted,
+            halted=self.is_halted,
+            active_halt_ids=tuple(h.halt_id for h in self.active_halts),
         )

@@ -72,16 +72,24 @@ class DataSplits(BaseModel):
 
 
 class EvaluationProtocol(BaseModel):
-    """Immutable mission evaluation rules locked before any research action runs."""
+    """Immutable mission evaluation rules locked before any research action runs.
+
+    v0.3 (R05/R10): locks ``min_sealed_net_return_bps``, required stress scenarios, and
+    mandatory lookahead/red-team checks directly inside the hashed protocol.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    protocol_version: str = "eval/1"
+    protocol_version: str = "eval/2"
     fee_bps: int = Field(default=10, ge=0, le=500)
     slippage_bps: int = Field(default=5, ge=0, le=500)
     min_trades: int = Field(default=10, ge=1)
     max_drawdown_bps: int = Field(default=1000, gt=0, le=10_000)
     max_target_bps: int = Field(default=2000, gt=0, le=10_000)
+    min_sealed_net_return_bps: int = Field(default=-100)
+    required_stress_scenarios: tuple[str, ...] = ("zero_cost", "ref_cost", "double_cost")
+    require_lookahead_check: bool = True
+    require_red_team_gate: bool = True
     complexity_limits: ComplexityLimits = Field(default_factory=ComplexityLimits)
 
     def protocol_hash(self) -> str:
@@ -94,25 +102,34 @@ class EvaluationProtocol(BaseModel):
 
 
 class BudgetSpec(BaseModel):
-    """Hard resource limits enforced by the Harness prior to every tool call."""
+    """Hard resource limits enforced by the Harness prior to every model/tool call."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     max_unique_candidates: int = Field(default=8, ge=1, le=200)
     max_model_calls: int = Field(default=24, ge=1, le=500)
+    max_tool_calls: int = Field(default=64, ge=1, le=1000)
     max_runtime_seconds: int = Field(default=3600, ge=10, le=86_400)
     max_sealed_evals: int = Field(default=1, ge=1, le=1)
+    max_estimated_cost_usd: float = Field(default=5.0, gt=0.0, le=500.0)
 
 
 class BudgetUsage(BaseModel):
-    """Mutable resource accounting persisted in SQLite after every settled action."""
+    """Mutable resource accounting persisted in SQLite with pre-call atomic reservations."""
 
     model_config = ConfigDict(extra="forbid")
 
     unique_candidates: int = Field(default=0, ge=0)
     model_calls: int = Field(default=0, ge=0)
+    model_calls_reserved: int = Field(default=0, ge=0)
+    tool_calls: int = Field(default=0, ge=0)
     sealed_evals: int = Field(default=0, ge=0)
     tool_failures: int = Field(default=0, ge=0)
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    estimated_cost_usd: float = Field(default=0.0, ge=0.0)
+    unknown_billing_calls: int = Field(default=0, ge=0)
+    deadline_utc_ms: int | None = Field(default=None, ge=0)
 
 
 class MissionSpec(BaseModel):

@@ -12,7 +12,12 @@ from okxquant.harness.models import (
     ToolResult,
     ToolStatus,
 )
-from okxquant.harness.runner import AgentAdapter, HarnessRunner, RecordedAgentAdapter
+from okxquant.harness.runner import (
+    INJECTED_REFERENCE_SENTINEL,
+    AgentAdapter,
+    HarnessRunner,
+    RecordedAgentAdapter,
+)
 from okxquant.harness.tools import ToolDefinition, ToolRegistry, ToolScope, build_default_registry
 
 __all__ = [
@@ -23,6 +28,7 @@ __all__ = [
     "DataSplits",
     "EvaluationProtocol",
     "HarnessRunner",
+    "INJECTED_REFERENCE_SENTINEL",
     "MissionSpec",
     "MissionStatus",
     "RecordedAgentAdapter",

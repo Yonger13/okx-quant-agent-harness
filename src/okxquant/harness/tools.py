@@ -30,6 +30,14 @@ class RecallExperimentsArgs(BaseModel):
     limit: int = Field(default=5, ge=1, le=20)
 
 
+class GetEvidenceArgs(BaseModel):
+    """Read-only tool allowing Agent or MCP client to fetch full authorized evidence (R07)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    evidence_id: str = Field(min_length=1, max_length=80)
+
+
 class SubmitStrategyArgs(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -48,6 +56,14 @@ class StressTestArgs(BaseModel):
 
     experiment_id: str = Field(min_length=1)
     scenarios: tuple[str, ...] = Field(default=("zero_cost", "ref_cost", "double_cost"))
+
+
+class RedTeamCheckArgs(BaseModel):
+    """Pre-nomination adversarial screening on visible validation data (R10)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    version_id: str = Field(min_length=1)
 
 
 class DiagnoseDiffArgs(BaseModel):
@@ -158,7 +174,7 @@ class ToolRegistry:
 
 
 def build_default_registry() -> ToolRegistry:
-    """Create the default v0.1 Research Agent toolset."""
+    """Create the default v0.3 Research Agent toolset."""
     registry = ToolRegistry()
     for definition in (
         ToolDefinition(
@@ -175,6 +191,14 @@ def build_default_registry() -> ToolRegistry:
             input_model=RecallExperimentsArgs,
         ),
         ToolDefinition(
+            name="get_evidence",
+            description=(
+                "Read-only lookup returning full structured payload and validity status for a "
+                "prior authorized evidence_id within the current mission."
+            ),
+            input_model=GetEvidenceArgs,
+        ),
+        ToolDefinition(
             name="submit_strategy",
             description=(
                 "Validate, complexity-check, canonical-hash, and register a strategy/1 DSL "
@@ -189,14 +213,21 @@ def build_default_registry() -> ToolRegistry:
         ),
         ToolDefinition(
             name="stress_test",
-            description="Run cost, slippage, and missing-data stress scenarios on an experiment.",
+            description="Run cost, slippage, and latency stress scenarios on an experiment.",
             input_model=StressTestArgs,
+        ),
+        ToolDefinition(
+            name="red_team_check",
+            description=(
+                "Run pre-nomination adversarial stress & anti-lookahead checks on validation data."
+            ),
+            input_model=RedTeamCheckArgs,
         ),
         ToolDefinition(
             name="diagnose_diff",
             description=(
-                "Read-only offline diff between two runs to separate execution/ledger faults "
-                "from genuine strategy failure."
+                "Read-only offline dual-run diff between left_run_id and right_run_id to separate "
+                "execution/ledger faults from genuine strategy failure."
             ),
             input_model=DiagnoseDiffArgs,
         ),
@@ -207,7 +238,10 @@ def build_default_registry() -> ToolRegistry:
         ),
         ToolDefinition(
             name="finish",
-            description="Nominate one frozen candidate for sealed evaluation or conclude mission.",
+            description=(
+                "Nominate one frozen candidate (requires valid dev, val, stress, and red-team "
+                "evidence) or conclude mission with no_candidate / insufficient_evidence."
+            ),
             input_model=FinishArgs,
         ),
     ):

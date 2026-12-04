@@ -1,8 +1,7 @@
-"""Multi-stage replay-diff engine using exact Decimal Ledger and prefix CheckpointCache."""
+"""Multi-stage injected & independent dual-run diff engine with lightweight CheckpointCache."""
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -11,6 +10,7 @@ from typing import Any
 
 from okxquant.diagnostics.models import (
     AlignmentReport,
+    DiagnosticMode,
     DiffOutcome,
     DiffReport,
     DiffStage,
@@ -41,40 +41,151 @@ class _ReplayState:
     oms_states: dict[str, str] = field(default_factory=dict)
     accepted_qty: dict[str, Decimal] = field(default_factory=dict)
     seen_fill_keys: set[str] = field(default_factory=set)
+    order_to_intent: dict[str, str] = field(default_factory=dict)
 
-    def stage_snapshot(self) -> dict[str, Any]:
+    def clone(self) -> _ReplayState:
+        """Fast structural clone eliminating slow generic copy.deepcopy overhead."""
+        return _ReplayState(
+            ledger=self.ledger.clone(copy_journal=False),
+            strategy_targets=dict(self.strategy_targets),
+            risk_decisions=dict(self.risk_decisions),
+            oms_states=dict(self.oms_states),
+            accepted_qty=dict(self.accepted_qty),
+            seen_fill_keys=set(self.seen_fill_keys),
+            order_to_intent=dict(self.order_to_intent),
+        )
+
+    def stage_snapshot(self, *, key_by_intent: bool = False) -> dict[str, Any]:
+        if key_by_intent:
+            oms_view = {
+                self.order_to_intent.get(oid, oid): st
+                for oid, st in sorted(self.oms_states.items())
+            }
+            merge_agg: dict[str, Decimal] = {}
+            for oid, qty in self.accepted_qty.items():
+                k = self.order_to_intent.get(oid, oid)
+                merge_agg[k] = merge_agg.get(k, ZERO) + qty
+            merge_view = {k: _dec_str(v) for k, v in sorted(merge_agg.items())}
+        else:
+            oms_view = dict(sorted(self.oms_states.items()))
+            merge_view = {k: _dec_str(v) for k, v in sorted(self.accepted_qty.items())}
         return {
             "strategy": dict(sorted(self.strategy_targets.items())),
             "risk": dict(sorted(self.risk_decisions.items())),
-            "oms": dict(sorted(self.oms_states.items())),
-            "merge": {k: _dec_str(v) for k, v in sorted(self.accepted_qty.items())},
+            "oms": oms_view,
+            "merge": merge_view,
             "ledger": self.ledger.snapshot_dict(),
         }
 
 
-class CheckpointCache:
-    """Prefix checkpoint cache keyed by (prefix_hash, ref_variant, cand_variant, initial_hash).
+def _freeze_val(val: Any) -> Any:
+    if isinstance(val, dict):
+        return tuple((k, _freeze_val(v)) for k, v in sorted(val.items()))
+    if isinstance(val, (list, tuple)):
+        return tuple(_freeze_val(v) for v in val)
+    return val
 
-    Accelerates repeated prefix replays during Delta Debugging while guaranteeing bit-identical
-    results relative to full replay from event 0.
+
+def _event_value_key(ev: TraceEvent) -> tuple[Any, ...]:
+    """Fast exact immutable value key (avoids Pydantic model_dump + JSON + SHA-256 per step)."""
+    return (
+        ev.event_id,
+        ev.engine_seq,
+        ev.event_type,
+        ev.order_id,
+        ev.business_intent_key,
+        ev.trade_id,
+        ev.feed,
+        ev.exchange_ts_ms,
+        ev.recv_ts_ms,
+        ev.requires,
+        _freeze_val(ev.payload),
+        None if ev.other_override is None else _freeze_val(ev.other_override),
+    )
+
+
+class CheckpointCache:
+    """Fast prefix-trie checkpoint cache with structural cloning, stride, and adaptive cutoff.
+
+    Replaces ``copy.deepcopy`` and per-event SHA-256 serialization with:
+    - Exact value-keyed integer Prefix Trie (O(1) per prefix step, collision-free)
+    - Lightweight structural ``_ReplayState.clone()`` (``Ledger.clone(copy_journal=False)``)
+    - Configurable ``stride`` (sparse checkpointing) and ``min_events_to_enable`` cutoff
     """
 
-    def __init__(self, *, max_entries: int = 2048) -> None:
+    def __init__(
+        self,
+        *,
+        max_entries: int = 2048,
+        stride: int = 1,
+        min_events_to_enable: int = 0,
+    ) -> None:
+        if stride < 1:
+            raise ValueError("stride must be >= 1")
         self._max_entries = max_entries
-        self._store: dict[str, tuple[_ReplayState, _ReplayState, FirstDivergence | None]] = {}
+        self._stride = stride
+        self._min_events_to_enable = min_events_to_enable
+        self._store: dict[int, tuple[_ReplayState, _ReplayState, FirstDivergence | None]] = {}
+        self._event_ids: dict[tuple[Any, ...], int] = {}
+        self._root_ids: dict[tuple[Any, ...], int] = {}
+        self._trie: dict[tuple[int, int], int] = {}
+        self._next_node = 1
         self.hits = 0
         self.misses = 0
 
+    @property
+    def stride(self) -> int:
+        return self._stride
+
+    @property
+    def min_events_to_enable(self) -> int:
+        return self._min_events_to_enable
+
+    def should_use(self, event_count: int) -> bool:
+        return event_count >= self._min_events_to_enable
+
     def clear(self) -> None:
         self._store.clear()
+        self._event_ids.clear()
+        self._root_ids.clear()
+        self._trie.clear()
+        self._next_node = 1
         self.hits = 0
         self.misses = 0
 
     def __len__(self) -> int:
         return len(self._store)
 
+    def root_node(
+        self,
+        initial_balances: dict[str, str],
+        ref_variant: str,
+        cand_variant: str,
+    ) -> int:
+        rkey = (tuple(sorted(initial_balances.items())), ref_variant, cand_variant)
+        nid = self._root_ids.get(rkey)
+        if nid is None:
+            nid = self._next_node
+            self._next_node += 1
+            self._root_ids[rkey] = nid
+        return nid
+
+    def step_prefix(self, parent_node: int, ev: TraceEvent) -> int:
+        ekey = _event_value_key(ev)
+        eid = self._event_ids.get(ekey)
+        if eid is None:
+            eid = len(self._event_ids) + 1
+            self._event_ids[ekey] = eid
+        edge = (parent_node, eid)
+        child = self._trie.get(edge)
+        if child is None:
+            child = self._next_node
+            self._next_node += 1
+            self._trie[edge] = child
+        return child
+
     def get(
-        self, key: str
+        self, key: int
     ) -> tuple[_ReplayState, _ReplayState, FirstDivergence | None] | None:
         hit = self._store.get(key)
         if hit is None:
@@ -82,26 +193,28 @@ class CheckpointCache:
             return None
         self.hits += 1
         left, right, first = hit
-        return copy.deepcopy(left), copy.deepcopy(right), first
+        return left.clone(), right.clone(), first
 
     def put(
         self,
-        key: str,
+        key: int,
         left: _ReplayState,
         right: _ReplayState,
         first: FirstDivergence | None,
     ) -> None:
         if len(self._store) >= self._max_entries:
-            # Simple FIFO eviction to bound peak memory
             oldest = next(iter(self._store))
             del self._store[oldest]
-        self._store[key] = (copy.deepcopy(left), copy.deepcopy(right), first)
+        self._store[key] = (left.clone(), right.clone(), first)
 
 
 def _apply_event(state: _ReplayState, event: TraceEvent, variant: str) -> None:
     etype = event.event_type
     oid = event.order_id or ""
     p = event.payload
+
+    if oid and event.business_intent_key and oid not in state.order_to_intent:
+        state.order_to_intent[oid] = event.business_intent_key
 
     if etype == "signal":
         inst = str(p.get("inst_id", "BTC-USDT"))
@@ -158,7 +271,6 @@ def _apply_event(state: _ReplayState, event: TraceEvent, variant: str) -> None:
         fee = parse_decimal(p.get("fee", "0"))
         close_order = bool(p.get("close_order", False))
 
-        # Fault-injection variants for rigorous holdout benchmarking
         if variant == "key-by-feed":
             dedup = f"{inst_id}/{oid}/{trade_id}/{event.feed}"
             effective_trade_id = f"{trade_id}@{event.feed}"
@@ -175,13 +287,12 @@ def _apply_event(state: _ReplayState, event: TraceEvent, variant: str) -> None:
         effective_fee_ccy = fee_ccy
         effective_fee = fee
         if variant == "quote-only" and fee_ccy == base_ccy:
-            # Classic multi-ccy accounting bug: deduct numeric base-fee value from quote currency
             effective_fee_ccy = quote_ccy
         elif variant == "double-fee":
             effective_fee = fee * Decimal("2")
 
         fill = FillEvent(
-            env="replay",
+            env=str(p.get("env", "replay")),
             inst_id=inst_id,
             ord_id=oid,
             trade_id=effective_trade_id,
@@ -201,6 +312,28 @@ def _apply_event(state: _ReplayState, event: TraceEvent, variant: str) -> None:
         return
 
 
+def replay_single_trace(
+    trace: ExecutionTrace,
+    *,
+    variant: str | None = None,
+) -> dict[str, Any]:
+    """Reconstruct complete terminal account & OMS state strictly from an exported trace (R12)."""
+    init_balances: dict[str, Decimal | str | int] = {
+        k: v for k, v in trace.initial_balances.items()
+    }
+    state = _ReplayState(ledger=Ledger(init_balances))
+    active_var = variant or trace.variant
+    for ev in trace.events:
+        _apply_event(state, ev, active_var)
+    return {
+        "run_id": trace.run_id,
+        "events_replayed": len(trace.events),
+        "state": state.stage_snapshot(),
+        "ledger_state_hash": state.ledger.state_hash(),
+        "invariant_violations": [v.code for v in state.ledger.check_invariants()],
+    }
+
+
 def _pair_event_inputs(event: TraceEvent) -> tuple[TraceEvent, TraceEvent]:
     if not event.other_override:
         return event, event
@@ -210,17 +343,21 @@ def _pair_event_inputs(event: TraceEvent) -> tuple[TraceEvent, TraceEvent]:
     return left_ev, right_ev
 
 
+def _event_fingerprint(event: TraceEvent) -> str:
+    ev_json = _canonical_json(event.model_dump(mode="json"))
+    return hashlib.sha256(ev_json.encode("utf-8")).hexdigest()[:24]
+
+
 def _prefix_key(
     *,
     prev_hash: str,
-    event: TraceEvent,
+    event_fp: str,
     ref_variant: str,
     cand_variant: str,
     init_hash: str,
 ) -> str:
-    ev_json = _canonical_json(event.model_dump(mode="json"))
-    raw = f"{prev_hash}|{ref_variant}|{cand_variant}|{init_hash}|{ev_json}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    raw = f"{prev_hash}|{ref_variant}|{cand_variant}|{init_hash}|{event_fp}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
 def diff_traces(
@@ -229,11 +366,13 @@ def diff_traces(
     reference_variant: str = "reference",
     candidate_variant: str | None = None,
     checkpoint_cache: CheckpointCache | None = None,
+    bypass_min_events: bool = False,
 ) -> DiffReport:
-    """Compare reference vs candidate execution stage-by-stage on identical event order."""
+    """Single-trace injected variant comparison (explicitly labeled ``mode='injected'``)."""
     if not trace.complete:
         notes = trace.missing_ranges or ("Trace explicitly marked incomplete",)
         return DiffReport(
+            mode=DiagnosticMode.INJECTED,
             outcome=DiffOutcome.INSUFFICIENT_EVIDENCE,
             first=None,
             end_diff=None,
@@ -243,11 +382,11 @@ def diff_traces(
 
     cand_var = candidate_variant or trace.variant
 
-    # Validate event ID uniqueness and prerequisite satisfaction up front
     seen_ids: set[str] = set()
     for ev in trace.events:
         if ev.event_id in seen_ids or any(req not in seen_ids for req in ev.requires):
             return DiffReport(
+                mode=DiagnosticMode.INJECTED,
                 outcome=DiffOutcome.INVALID,
                 first=None,
                 end_diff=None,
@@ -258,20 +397,15 @@ def diff_traces(
     init_balances: dict[str, Decimal | str | int] = {
         k: v for k, v in trace.initial_balances.items()
     }
-    init_hash = hashlib.sha256(_canonical_json(trace.initial_balances).encode("utf-8")).hexdigest()
-
-    # Compute rolling prefix keys so CheckpointCache can resume from longest cached prefix
-    prefix_keys: list[str] = []
-    rolling = "ROOT"
-    for ev in trace.events:
-        rolling = _prefix_key(
-            prev_hash=rolling,
-            event=ev,
-            ref_variant=reference_variant,
-            cand_variant=cand_var,
-            init_hash=init_hash,
-        )
-        prefix_keys.append(rolling)
+    use_cache = checkpoint_cache is not None and (
+        bypass_min_events or checkpoint_cache.should_use(len(trace.events))
+    )
+    prefix_keys: list[int] = []
+    if use_cache and checkpoint_cache is not None:
+        node = checkpoint_cache.root_node(trace.initial_balances, reference_variant, cand_var)
+        for ev in trace.events:
+            node = checkpoint_cache.step_prefix(node, ev)
+            prefix_keys.append(node)
 
     start_idx = 0
     cache_hits = 0
@@ -279,8 +413,10 @@ def diff_traces(
     right_state = _ReplayState(ledger=Ledger(init_balances))
     first: FirstDivergence | None = None
 
-    if checkpoint_cache is not None and trace.events:
+    if use_cache and checkpoint_cache is not None and trace.events:
         for probe in range(len(trace.events) - 1, -1, -1):
+            if (probe + 1) % checkpoint_cache.stride != 0 and probe != len(trace.events) - 1:
+                continue
             cached = checkpoint_cache.get(prefix_keys[probe])
             if cached is not None:
                 left_state, right_state, first = cached
@@ -325,7 +461,11 @@ def diff_traces(
                     )
                     break
 
-        if checkpoint_cache is not None:
+        if (
+            use_cache
+            and checkpoint_cache is not None
+            and ((idx + 1) % checkpoint_cache.stride == 0 or idx == len(trace.events) - 1)
+        ):
             checkpoint_cache.put(prefix_keys[idx], left_state, right_state, first)
 
     left_end = left_state.stage_snapshot()
@@ -340,6 +480,7 @@ def diff_traces(
         outcome = DiffOutcome.INTERNAL_DIFFERENCE
 
     return DiffReport(
+        mode=DiagnosticMode.INJECTED,
         outcome=outcome,
         first=first,
         end_diff=end_diff,
@@ -351,8 +492,189 @@ def diff_traces(
     )
 
 
+def _external_input_fields(ev: TraceEvent) -> dict[str, Any]:
+    """Extract external venue/market input fields (ignoring internal strategy/risk outputs)."""
+    if ev.event_type == "fill":
+        return {
+            "side": ev.payload.get("side"),
+            "qty": ev.payload.get("qty"),
+            "price": ev.payload.get("price"),
+            "fee_ccy": ev.payload.get("fee_ccy"),
+            "fee": ev.payload.get("fee"),
+        }
+    if ev.event_type == "bar":
+        return dict(ev.payload)
+    return {}
+
+
+def compare_runs(
+    left: ExecutionTrace,
+    right: ExecutionTrace,
+    *,
+    left_variant: str | None = None,
+    right_variant: str | None = None,
+) -> DiffReport:
+    """Compare TWO independent execution traces stage-by-stage (fixes R06!).
+
+    - Reads and replays BOTH ``left`` and ``right`` independently (symmetric under swap).
+    - Checks completeness, gap events, and opening balance compatibility first.
+    - Aligns events step-by-step by semantic key (``event_type``, ``business_intent_key`` /
+      position index), comparing ``input -> strategy -> risk -> oms -> merge -> ledger``.
+    - Identical inputs with diverging strategy target (e.g., 0 vs 1,000 bps) pinpoint
+      ``DiffStage.STRATEGY`` with ``DiffOutcome.INTERNAL_DIFFERENCE``.
+    """
+    notes: list[str] = []
+    if not left.complete or not right.complete:
+        if not left.complete:
+            notes.append(f"Left trace {left.run_id!r} incomplete: {left.missing_ranges}")
+        if not right.complete:
+            notes.append(f"Right trace {right.run_id!r} incomplete: {right.missing_ranges}")
+        return DiffReport(
+            mode=DiagnosticMode.DUAL_RUN,
+            outcome=DiffOutcome.INSUFFICIENT_EVIDENCE,
+            missing_evidence_notes=tuple(notes),
+        )
+
+    # Reject if either side recorded unresolved market gap events that prevent comparability
+    left_gaps = [e.event_id for e in left.events if e.event_type == "gap"]
+    right_gaps = [e.event_id for e in right.events if e.event_type == "gap"]
+    if left_gaps != right_gaps:
+        return DiffReport(
+            mode=DiagnosticMode.DUAL_RUN,
+            outcome=DiffOutcome.INSUFFICIENT_EVIDENCE,
+            missing_evidence_notes=(
+                f"Asymmetric market gaps: left={left_gaps}, right={right_gaps}",
+            ),
+        )
+
+    if left.initial_balances != right.initial_balances:
+        return DiffReport(
+            mode=DiagnosticMode.DUAL_RUN,
+            outcome=DiffOutcome.DIFFERENT_INPUT,
+            first=FirstDivergence(
+                event_id="opening_snapshot",
+                engine_seq=0,
+                stage=DiffStage.INPUT,
+                left_value=left.initial_balances,
+                right_value=right.initial_balances,
+            ),
+            end_diff=True,
+            missing_evidence_notes=("Opening balances differ between left and right runs",),
+        )
+
+    l_init: dict[str, Decimal | str | int] = dict(left.initial_balances)
+    r_init: dict[str, Decimal | str | int] = dict(right.initial_balances)
+    l_state = _ReplayState(ledger=Ledger(l_init))
+    r_state = _ReplayState(ledger=Ledger(r_init))
+    l_var = left_variant or left.variant
+    r_var = right_variant or right.variant
+
+    # Ignore pure ticker distractors when aligning independent streams
+    l_core = [e for e in left.events if e.event_type not in {"ticker", "gap"}]
+    r_core = [e for e in right.events if e.event_type not in {"ticker", "gap"}]
+
+    first: FirstDivergence | None = None
+    max_len = max(len(l_core), len(r_core))
+    comparable = min(len(l_core), len(r_core))
+
+    for idx in range(max_len):
+        le = l_core[idx] if idx < len(l_core) else None
+        re = r_core[idx] if idx < len(r_core) else None
+
+        if le is not None:
+            _apply_event(l_state, le, l_var)
+        if re is not None:
+            _apply_event(r_state, re, r_var)
+
+        if first is not None:
+            continue
+
+        # Structural mismatch (one side emitted an event the other did not)
+        if le is None or re is None:
+            present = le or re
+            assert present is not None
+            stage = (
+                DiffStage.STRATEGY
+                if present.event_type == "signal"
+                else DiffStage.RISK
+                if present.event_type == "risk"
+                else DiffStage.MERGE
+                if present.event_type == "fill"
+                else DiffStage.OMS
+            )
+            first = FirstDivergence(
+                event_id=present.event_id,
+                engine_seq=present.engine_seq,
+                stage=stage,
+                business_intent_key=present.business_intent_key,
+                left_value=le.model_dump(mode="json") if le is not None else None,
+                right_value=re.model_dump(mode="json") if re is not None else None,
+            )
+            continue
+
+        # Check external input differences first (e.g. venue fill price differs)
+        l_in = _external_input_fields(le)
+        r_in = _external_input_fields(re)
+        if le.event_type == re.event_type and l_in != r_in:
+            first = FirstDivergence(
+                event_id=le.event_id,
+                engine_seq=le.engine_seq,
+                stage=DiffStage.INPUT,
+                business_intent_key=le.business_intent_key or re.business_intent_key,
+                left_value=l_in,
+                right_value=r_in,
+                upstream_event_ids=le.requires,
+            )
+            continue
+
+        l_snap = l_state.stage_snapshot(key_by_intent=True)
+        r_snap = r_state.stage_snapshot(key_by_intent=True)
+        for stage in (
+            DiffStage.STRATEGY,
+            DiffStage.RISK,
+            DiffStage.OMS,
+            DiffStage.MERGE,
+            DiffStage.LEDGER,
+        ):
+            if l_snap[stage.value] != r_snap[stage.value]:
+                first = FirstDivergence(
+                    event_id=le.event_id,
+                    engine_seq=le.engine_seq,
+                    stage=stage,
+                    business_intent_key=le.business_intent_key or re.business_intent_key,
+                    left_value=l_snap[stage.value],
+                    right_value=r_snap[stage.value],
+                    upstream_event_ids=le.requires,
+                )
+                break
+
+    l_end = l_state.stage_snapshot(key_by_intent=True)
+    r_end = r_state.stage_snapshot(key_by_intent=True)
+    end_diff = l_end != r_end
+
+    if first is None:
+        outcome = DiffOutcome.EQUAL
+    elif first.stage is DiffStage.INPUT:
+        outcome = DiffOutcome.DIFFERENT_INPUT
+    else:
+        outcome = DiffOutcome.INTERNAL_DIFFERENCE
+
+    return DiffReport(
+        mode=DiagnosticMode.DUAL_RUN,
+        outcome=outcome,
+        first=first,
+        end_diff=end_diff,
+        left_end_state=l_end,
+        right_end_state=r_end,
+        comparable_events=comparable,
+        missing_evidence_notes=tuple(notes),
+        replay_events_executed=len(l_core) + len(r_core),
+        cache_hits=0,
+    )
+
+
 def align_traces(left: ExecutionTrace, right: ExecutionTrace) -> AlignmentReport:
-    """Align independent captures (e.g., Paper vs Demo) strictly by business_intent_key."""
+    """Align independent captures strictly by business_intent_key."""
     notes: list[str] = []
     if not left.complete or not right.complete:
         notes.append("At least one capture is marked incomplete; cross-mode diff is inconclusive.")

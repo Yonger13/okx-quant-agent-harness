@@ -234,29 +234,117 @@ def test_budget_exhaustion_and_sealed_holdout_anti_phacking_lock(tmp_path: Path)
         ]
     )
     results = runner.run("M_BUDGET", adapter)
+    # R08: max_model_calls=2 blocks the 3rd adapter call BEFORE issuing it
     assert [r.status for r in results] == [
         ToolStatus.OK,
         ToolStatus.OK,
-        ToolStatus.BUDGET_EXHAUSTED,
     ]
-    _, status, _ = store.get_mission("M_BUDGET")
+    _, status, usage = store.get_mission("M_BUDGET")
     assert status is MissionStatus.BUDGET_EXHAUSTED
+    assert usage.model_calls == 2
 
     # Anti-p-hacking: two different missions sharing the same sealed split + protocol
-    runner.create_mission(_mission("M_EVAL_1"))
-    runner.create_mission(_mission("M_EVAL_2"))
+    ds_store = ParquetDatasetStore(tmp_path / "data_lock")
+    step = BarInterval.M15.duration_ms
+    start = 1_735_689_600_000
+    candles = generate_synthetic_candles(bar=BarInterval.M15, start_ts_ms=start, count=480)
+    manifest_path, _ = ds_store.publish_dataset(
+        dataset_id="ds_lock_v1",
+        env="synthetic",
+        instrument=default_btc_usdt_spec(),
+        bar=BarInterval.M15,
+        start_ts_ms=start,
+        end_ts_ms=start + 480 * step,
+        candles=candles,
+    )
+    runner_lock = HarnessRunner(
+        store,
+        dataset_store=ds_store,
+        dataset_manifests={"ds_lock_v1": manifest_path},
+    )
+    splits = DataSplits(
+        dataset_id="ds_lock_v1",
+        dev_start_ms=start,
+        dev_end_ms=start + 180 * step,
+        val_start_ms=start + 180 * step,
+        val_end_ms=start + 330 * step,
+        sealed_start_ms=start + 330 * step,
+        sealed_end_ms=start + 480 * step,
+    )
+    active_spec = {
+        "schema": "strategy/1",
+        "hypothesis": "Fast 6-bar mean above 18-bar mean captures trend.",
+        "instrument": "BTC-USDT",
+        "bar": "15m",
+        "enter": ["gt", ["mean", "close", 6], ["mean", "close", 18]],
+        "exit": ["lt", ["mean", "close", 6], ["mean", "close", 18]],
+        "target_bps": 1500,
+        "cooldown_bars": 2,
+        "stop_loss_bps": 200,
+        "execution_policy": {"limit_offset_bps": 120, "order_ttl_bars": 3},
+    }
 
     for mid in ("M_EVAL_1", "M_EVAL_2"):
-        runner.execute_action(
+        runner_lock.create_mission(
+            MissionSpec(
+                mission_id=mid,
+                objective="Verify one-shot sealed holdout lock across missions.",
+                allowed_instruments=("BTC-USDT",),
+                allowed_bars=(BarInterval.M15,),
+                splits=splits,
+                protocol=EvaluationProtocol(min_trades=1, max_target_bps=2000),
+                budget=BudgetSpec(max_unique_candidates=4, max_model_calls=12),
+            )
+        )
+        runner_lock.execute_action(
             mid,
             AgentAction(
                 action_id="S1",
                 tool="submit_strategy",
-                args={"spec": _valid_spec(20)},
+                args={"spec": active_spec},
                 reason="Submit candidate",
             ),
         )
-        runner.execute_action(
+        runner_lock.execute_action(
+            mid,
+            AgentAction(
+                action_id="D1",
+                tool="run_backtest",
+                args={"version_id": f"{mid}-V01", "window": "dev"},
+                reason="Dev backtest",
+            ),
+        )
+        val_res = runner_lock.execute_action(
+            mid,
+            AgentAction(
+                action_id="V1",
+                tool="run_backtest",
+                args={"version_id": f"{mid}-V01", "window": "val"},
+                reason="Val backtest",
+            ),
+        )
+        runner_lock.execute_action(
+            mid,
+            AgentAction(
+                action_id="ST1",
+                tool="stress_test",
+                args={
+                    "experiment_id": val_res.payload["experiment_id"],
+                    "scenarios": ["zero_cost", "ref_cost", "double_cost"],
+                },
+                reason="Required cost stress tests",
+            ),
+        )
+        runner_lock.execute_action(
+            mid,
+            AgentAction(
+                action_id="RT1",
+                tool="red_team_check",
+                args={"version_id": f"{mid}-V01"},
+                reason="Pre-nomination red-team check",
+            ),
+        )
+        fin = runner_lock.execute_action(
             mid,
             AgentAction(
                 action_id="F1",
@@ -269,10 +357,11 @@ def test_budget_exhaustion_and_sealed_holdout_anti_phacking_lock(tmp_path: Path)
                 reason="Nominate candidate",
             ),
         )
+        assert fin.status is ToolStatus.OK
 
-    runner.consume_sealed_holdout("M_EVAL_1", "M_EVAL_1-V01")
+    runner_lock.consume_sealed_holdout("M_EVAL_1", "M_EVAL_1-V01")
     with pytest.raises(SealedHoldoutAlreadyUsedError):
-        runner.consume_sealed_holdout("M_EVAL_2", "M_EVAL_2-V01")
+        runner_lock.consume_sealed_holdout("M_EVAL_2", "M_EVAL_2-V01")
 
     store.close()
 

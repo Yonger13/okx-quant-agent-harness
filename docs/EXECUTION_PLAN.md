@@ -1,49 +1,45 @@
-# OKX Quant Agent Harness — 分阶段具体执行计划与完成状态
+# OKX Quant Agent Harness — 分阶段执行计划与验收状态
 
-本文档面向 **双目标（求职作品集 + 长期自用量化框架）**，记录项目 3 个里程碑的工程交付与验收门槛。**Milestone 1（v0.1）与 Milestone 2（v0.2）全部核心代码、离线测试与基准实测已交付并验收通过。**
-
----
-
-## v0.1 代码契约固化的 3 条核心机制（已完成）
-
-1. **原生 `Strategy` 协议 + 带 AlphaAgent 复杂度上限的 `strategy/1` DSL 编译器**
-   - 统一确定性协议 `Strategy.on_bar(ctx) -> TargetAllocation | None`（支持 `1m/5m/15m/1h/4h`），AI 编译出的 `CompiledDslStrategy` 与手写 Python/ML 策略无缝共用引擎。
-   - 白名单算子、静态类型检查、禁止 `lag <= 0` 前视、`ComplexityLimits`（最大深度/节点数/参数数）、交换律规范化哈希去重，并内置 `cooldown_bars`、`stop_loss_bps`、`trailing_stop_bps` 与 `ExecutionPolicy`（`limit_offset_bps` / TTL / 再平衡死区）。
-2. **MCP 兼容的服务端受控工具协议 + SQLite 崩溃恢复 + 封存集硬锁**
-   - `ToolRegistry` 集中校验参数（`extra="forbid"`）并直接通过 `HarnessMcpServer` 挂载为 JSON-RPC 2.0 MCP Server。
-   - `SQLiteHarnessStore` 实现 `(mission_id, action_id)` 幂等恢复、硬预算截断与跨任务 `sealed_holdout_locks`。
-3. **FinRelBench 三层可靠性评测 + Decimal 精确账本与不变量自检**
-   - `ReliabilityScorecard` 从可执行率、边界/归因忠实度、样本外状态三层度量 Agent（Reliable Before Profitable）。
-   - `Ledger` 禁用二进制浮点，支持多币种冻结/解冻、计价币与基础币扣费、跨渠道成交幂等与 `check_invariants()`。
+本文档记录项目从 `v0.1.0` → `v0.2.0` → `v0.3.0` 的工程演进与实测验收状态，明确区分**已离线闭环验收项**与**需真实 API Key / 真实墙钟观察 / 用户授权的待测项**。
 
 ---
 
-## Milestone 1（v0.1，已完成）：离线自主研究闭环
+## Milestone 1（`v0.1.0`，已完成）：离线自主研究底座
 
-| 周次 | 交付模块 | 实现状态 | 实测验收结果 |
+- 原生 `Strategy` 协议 + 带 AlphaAgent AST 复杂度上限与交换律规范哈希的 `strategy/1` DSL 编译器；
+- MCP 兼容服务端 `ToolRegistry`、SQLite WAL 状态持久化、一次性封存集锁与 `Decimal` 精确多币种账本；
+- OKX v5 公开行情历史回溯、原子 Parquet SHA-256 清单、事件驱动回测与压力测试套件。
+
+---
+
+## Milestone 2（`v0.2.0`，已完成）：模拟交易 Infra、Demo 对账与回放缩减
+
+- Live WS 实时 K 线录制与断线重叠补缺、风控链、SQLite OMS、Paper 模拟引擎与 OKX Demo 区域隔离/HMAC 签名适配器；
+- 启动/重连对账器、Python 正式版多阶段差异定位、Delta Debugging 回归包导出与离线重放；
+- 本地只读 FastAPI 工作台与 stdio JSON-RPC 2.0 MCP Server。
+
+---
+
+## Milestone 3（`v0.3.0`，已完成离线工程闭环）：审查缺陷修复（R01–R13）与实证实验升级
+
+针对 [OKX量化Agent改进方案.md](../OKX量化Agent改进方案.md) 中的 6 个工作包（A–F）和 13 项代码审查缺陷（R01–R13）全部完成重构与自动化回归验收：
+
+| 工作包 | 覆盖缺陷 / 目标 | 核心改造 | 验收状态 |
 |---|---|---|---|
-| **W1** | `domain/`、`ledger/`、`strategy/`、`spec/`、`compiler/`、`harness/`、`storage/`、`cli/` | **已完成** | 第 11 节 USDT/BTC 扣费手算精确匹配；非法 DSL、负滞后前视与封存越权 100% 拦截 |
-| **W2** | `market/`（OKX REST 回溯 + 原子 Parquet SHA-256 清单）、`engine/`（事件回测 + 压力测试 + 未来扰动校验） | **已完成** | 3 次重复运行 `normalized_output_hash` 100% 一致；未来 10 根扰动前序订单/成交/净值零变化 |
-| **W3** | `agent/`（OpenAI 兼容强/轻模型路由与归档）、`memory/`（dev 行为相似度去重、假设对齐、RD-Agent 分支调度）、离线 `diagnose_diff` | **已完成** | 故障注入隔离率 **100%**（6/6）、误停率 **0%**、错误改策略次数 **0**（对照组 48 次） |
-| **W4** | `evaluation/`（红队自检 + 独立封存终评）、`registry/`（不可变 Paper/Demo 发布包）、`mcp/`（JSON-RPC 2.0 MCP Server）、`ui/`（只读 FastAPI 工作台） | **已完成** | 跨任务重查封存集必报 `SealedHoldoutAlreadyUsedError`；MCP 继承完全一致边界；UI HTML 严格防 XSS |
-| **W5** | `benchmarks/`（10 任务 × 3 种子策略对照 + 故障归因消融）与 [BENCHMARKS.md](BENCHMARKS.md) | **已完成** | 已生成离线可复现基准报告 [benchmarks_results.json](benchmarks_results.json) |
+| **A · 基线固定与口径修正** | 固定 `v0.2.0` 基准快照，纠正 5 项旧口径 | 存档 [benchmarks_v0.2.0_baseline.json](benchmarks_v0.2.0_baseline.json)，重写指标统计与全部文档说明 | **已完成** |
+| **B · 交易与账务安全** | **R01–R04** + 4 处中断恢复 | 多来源停机隔离表（SQLite 持久化）、OMS+Ledger 单事务提交与影子回滚、重启自动重建冻结账本与去重集合、终态不可回退与准备金保持 | **已完成**（含 4 处真实子进程 `os._exit(137)` 崩溃恢复 + 重复回报测试） |
+| **C · 评估与发布绑定** | **R05、R10** | 收益阈值与必查项锁入 `EvaluationProtocol`、`NOT_RUN` 必查项不放行、`certificate_sha256` 全摘要绑定、发布核验策略规范哈希、提名强制 `dev+val+stress+red_team` 且拦截受污染证据 | **已完成**（正/负向对照全绿） |
+| **D · 统一成交模型与独立双轨迹诊断** | **R06、R11–R13** | Backtest 与 Paper 共享 `LimitFillSimulator`（`bar-close-v2` 成交量上限/部分成交/FIFO/TTL）、Paper 冻结真实开账余额与独立重放、真双轨迹对称比对 `compare_runs`、`MinimalityStatus` 诚实报告 | **已完成**（实验二 Backtest vs Paper 12/12 命中、0/9 误报、3/3 暂态终态一致、3/3 复合故障） |
+| **E · AI 闭环可用性、硬预算与端到端 CLI/UI** | **R07–R09** + `research` 命令 + `/accounts` | 富观测摘要/具体错误位置/父规则注入 + `get_evidence`、请求前原子预算预留（含重试/超时未知账单）、`HarnessRunner.from_db` 跨进程自动加载、新增 `okxq research run/resume/report` 与工作台父子 DSL diff + 只读 `/accounts` | **已完成**（含真实跨进程 `okxq mcp-serve` 子进程回测验证） |
+| **F · 三项实证实验与缓存优化** | 实验一、实验二、实验三 | 实验一（20 配对任务诚实语义误改统计）、实验二（独立双轨迹泛化）、实验三（Prefix-Trie 稀疏 `stride=4` 自适应缓存：短轨迹 10.06 ms 自动跳过，长轨迹 29.85 ms 实现 **-15.4%** 墙钟加速且输出位级一致） | **已完成离线部分**（全量 `pytest` 49/49、`ruff` 0、`mypy --strict` 0） |
 
 ---
 
-## Milestone 2（v0.2，已完成）：实时模拟交易 Infra + OKX Demo 对账 + Python 回放缩减
+## 显式待测与后续准入清单（严禁与离线结果混谈）
 
-| 周次 | 交付模块 | 实现状态 | 实测验收结果 |
-|---|---|---|---|
-| **W6–W7** | `market/live.py`（WS `candle1m` Gzip 原始录制 + 断线重叠补缺）、`risk/`（第 11 节精确边界与回撤熔断）、`oms/`（SQLite 崩溃恢复、传输态/交易所态分离、防暂态回退）、`execution/paper/` | **已完成** | 24 小时（1,440 根 1m）+ 3 次主动断线演练 100% 恢复，补入历史不发过时单，账务不变量违背 **0** |
-| **W8–W9** | `execution/okx_demo/`（区域域名白名单 + `x-simulated-trading: 1` 硬校验 + HMAC-SHA256 签名 + 校时门禁 + 预留配额限流）、`reconcile/`（启动/重连 WS+REST 归并与余额收敛） | **已完成（Mock 契约全绿；真实 Demo 账户联调需运行时注入个人 Demo 密钥）** | 覆盖 HTTP 200 单项 `sCode` 失败、时钟偏移阻断、未知订单先查后决、无初始挂单快照归并与余额差异拦截 |
-| **W10–W11** | `diagnostics/` + `replay/`（Python 正式版多阶段比对、跨流业务意图对齐、依赖感知 Delta Debugging、前缀检查点缓存、SHA-256 离线回归包） | **已完成** | 70 例留出集联合命中率 **100%**（≥90%）、误报 **0%**（≤5%）、回归包重放 **100%**；检查点缓存减少 **45.01%** 重放事件且输出 100% 一致 |
+以下项目依赖真实外部凭据、真实连续时间观察或用户授权，当前显式标为 **待测**：
 
----
-
-## Milestone 3（v0.3+，长期个人自用演进 — 按需扩展）
-
-核心工程框架已完整稳定，后续按个人真实研究与交易需求增量扩展：
-- 接入个人自定义 Python/ML 多因子策略（直接实现 `Strategy` 协议，无需改动引擎）；
-- 使用个人 OKX Demo API 凭据（通过环境变量注入，绝不入库）运行真实网络联调与长期 Demo 挂机；
-- 多品种组合分配（Portfolio Allocator）与 OKX USDT 本位永续合约（`SWAP`：做空、资金费率、保证金/强平风控）；
-- 在 Demo 长期无对账异常后，再单独设计隔离的小资金实盘出口。
+- [ ] **真实 LLM 模型对照实验**：注入真实 API Key 后，按实验一同配对协议对比同模型开/关双轨迹工具的误改率、成本、失败样例与可审计修订链路（当前离线仅覆盖确定性规则基线）；
+- [ ] **连续 24 小时墙钟 Paper 观察**：接入实时行情流运行真实 24 小时墙钟观测，记录真实起止时间、网络缺口、重连与未决订单（离线 1,440 根合成分钟线仅作加速恢复演练）；
+- [ ] **受控 OKX Demo 实网联调**：在取得用户显式授权并配置 Demo API 环境变量后，执行小额度模拟盘端到端联调与连续对账确认；
+- [ ] **个人自用扩展（按需）**：接入自定义 Python/ML 多因子策略、多品种组合分配与永续合约（`SWAP`）模块。

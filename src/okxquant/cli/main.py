@@ -12,6 +12,11 @@ from typing import Any
 
 import uvicorn
 
+from okxquant.agent import (
+    IterativeResearchAgent,
+    ModelRoutingConfig,
+    OpenAICompatibleLlmAdapter,
+)
 from okxquant.benchmarks import run_all_benchmarks, run_paper_24h_soak_benchmark
 from okxquant.compiler import CompilationError, compile_strategy_spec
 from okxquant.diagnostics import (
@@ -19,6 +24,7 @@ from okxquant.diagnostics import (
     DiffOutcome,
     ExecutionTrace,
     RegressionPack,
+    compare_runs,
     diff_traces,
 )
 from okxquant.domain import BarInterval, FillEvent, Side
@@ -35,6 +41,7 @@ from okxquant.harness import (
     EvaluationProtocol,
     HarnessRunner,
     MissionSpec,
+    MissionStatus,
     RecordedAgentAdapter,
     ToolScope,
     build_default_registry,
@@ -56,7 +63,7 @@ from okxquant.strategy import (
     NoTradeBaselineStrategy,
     Strategy,
 )
-from okxquant.ui import create_app
+from okxquant.ui import create_app, render_mission_report_html
 
 
 def _cmd_validate_dsl(path: str) -> int:
@@ -208,9 +215,157 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _build_research_adapter(
+    *,
+    agent_mode: str,
+    spec: MissionSpec,
+    store: SQLiteHarnessStore,
+    actions_path: str | None,
+    llm_config_path: str | None,
+) -> Any:
+    if agent_mode == "recorded":
+        if not actions_path:
+            raise ValueError("--actions <actions.json> is required when --agent recorded")
+        raw_actions = json.loads(Path(actions_path).read_text(encoding="utf-8"))
+        actions = [AgentAction.model_validate(item) for item in raw_actions]
+        return RecordedAgentAdapter(actions)
+
+    if agent_mode == "llm":
+        if not llm_config_path:
+            raise ValueError("--llm-config <routing.json> is required when --agent llm")
+        routing = ModelRoutingConfig.model_validate_json(
+            Path(llm_config_path).read_text(encoding="utf-8")
+        )
+        return OpenAICompatibleLlmAdapter(
+            routing,
+            on_archive=lambda rec: store.record_llm_call(
+                call_id=rec.call_id,
+                mission_id=rec.mission_id,
+                role=rec.role.value,
+                provider=rec.provider,
+                model_name=rec.model_name,
+                prompt_template_hash=rec.prompt_template_hash,
+                payload_json=rec.model_dump_json(),
+            ),
+        )
+
+    return IterativeResearchAgent(
+        inst_id=spec.allowed_instruments[0],
+        bar=spec.allowed_bars[0],
+        max_candidates=min(4, spec.budget.max_unique_candidates),
+    )
+
+
+def _cmd_research_run(args: argparse.Namespace) -> int:
+    mission_spec = MissionSpec.model_validate_json(Path(args.mission).read_text(encoding="utf-8"))
+    store = SQLiteHarnessStore(args.db)
+    try:
+        runner = HarnessRunner(store, artifacts_dir=args.artifacts_dir)
+        runner.create_mission(mission_spec)
+        content_hash = runner.bind_mission_dataset(
+            mission_spec.mission_id,
+            data_dir=args.data_dir,
+            manifest_path=args.manifest,
+        )
+        adapter = _build_research_adapter(
+            agent_mode=args.agent,
+            spec=mission_spec,
+            store=store,
+            actions_path=args.actions,
+            llm_config_path=args.llm_config,
+        )
+        results = runner.run(mission_spec.mission_id, adapter, max_steps=args.max_steps)
+        _, status, usage = store.get_mission(mission_spec.mission_id)
+        scorecard = runner.build_reliability_scorecard(mission_spec.mission_id)
+        print(
+            json.dumps(
+                {
+                    "mission_id": mission_spec.mission_id,
+                    "db_path": str(args.db),
+                    "agent_mode": args.agent,
+                    "dataset_content_hash": content_hash,
+                    "status": status.value,
+                    "actions_executed": len(results),
+                    "budget_usage": usage.model_dump(mode="json"),
+                    "reliability_scorecard": scorecard.model_dump(mode="json"),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    finally:
+        store.close()
+
+
+def _cmd_research_resume(args: argparse.Namespace) -> int:
+    store, runner = HarnessRunner.from_db(args.db, artifacts_dir=args.artifacts_dir)
+    try:
+        spec, status, _ = store.get_mission(args.mission_id)
+        if status is MissionStatus.PAUSED:
+            runner.resume(args.mission_id)
+        adapter = _build_research_adapter(
+            agent_mode=args.agent,
+            spec=spec,
+            store=store,
+            actions_path=args.actions,
+            llm_config_path=args.llm_config,
+        )
+        results = runner.run(args.mission_id, adapter, max_steps=args.max_steps)
+        _, final_status, usage = store.get_mission(args.mission_id)
+        scorecard = runner.build_reliability_scorecard(args.mission_id)
+        print(
+            json.dumps(
+                {
+                    "mission_id": args.mission_id,
+                    "resumed_from_db": str(args.db),
+                    "agent_mode": args.agent,
+                    "status": final_status.value,
+                    "new_actions_executed": len(results),
+                    "budget_usage": usage.model_dump(mode="json"),
+                    "reliability_scorecard": scorecard.model_dump(mode="json"),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    finally:
+        store.close()
+
+
+def _cmd_research_report(args: argparse.Namespace) -> int:
+    store = SQLiteHarnessStore(args.db)
+    try:
+        html_doc = render_mission_report_html(store, args.mission_id)
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(html_doc, encoding="utf-8")
+        print(
+            json.dumps(
+                {
+                    "mission_id": args.mission_id,
+                    "output_path": str(out),
+                    "bytes_written": len(html_doc.encode("utf-8")),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    finally:
+        store.close()
+
+
 def _cmd_diff(args: argparse.Namespace) -> int:
-    trace = ExecutionTrace.model_validate_json(Path(args.trace).read_text(encoding="utf-8"))
-    report = diff_traces(trace, candidate_variant=args.candidate_variant)
+    left_trace = ExecutionTrace.model_validate_json(Path(args.trace).read_text(encoding="utf-8"))
+    if args.right:
+        right_trace = ExecutionTrace.model_validate_json(
+            Path(args.right).read_text(encoding="utf-8")
+        )
+        report = compare_runs(left_trace, right_trace)
+    else:
+        report = diff_traces(left_trace, candidate_variant=args.candidate_variant)
     print(report.model_dump_json(indent=2))
     return 0
 
@@ -224,7 +379,14 @@ def _cmd_reduce(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    cache = CheckpointCache() if not args.no_cache else None
+    cache = (
+        None
+        if args.no_cache
+        else CheckpointCache(
+            stride=args.cache_stride,
+            min_events_to_enable=args.cache_min_events,
+        )
+    )
     reduction = reduce_trace(
         trace,
         report.first,
@@ -246,10 +408,13 @@ def _cmd_reduce(args: argparse.Namespace) -> int:
                 "retained_events": reduction.retained_event_count,
                 "retained_ids": list(reduction.retained_event_ids),
                 "irreducible": reduction.irreducible,
+                "minimality_status": reduction.minimality_status.value,
+                "stop_reason": reduction.stop_reason,
                 "trials": reduction.trials,
                 "skipped_invalid_candidates": reduction.skipped_invalid_candidates,
                 "total_replayed_events": reduction.total_replayed_events,
                 "cache_hits": reduction.cache_hits,
+                "elapsed_ms": reduction.elapsed_ms,
                 "trace_sha256": pack.trace_sha256,
             },
             indent=2,
@@ -284,8 +449,8 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 
 
 def _cmd_mcp_serve(args: argparse.Namespace) -> int:
-    store = SQLiteHarnessStore(args.db)
-    runner = HarnessRunner(store)
+    # R09 fix: share cross-process mission/dataset hydration entrypoint with CLI research resume
+    store, runner = HarnessRunner.from_db(args.db, artifacts_dir=args.artifacts_dir)
     server = HarnessMcpServer(runner, mission_id=args.mission_id)
     try:
         server.serve_stdio()
@@ -295,7 +460,7 @@ def _cmd_mcp_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_ui(args: argparse.Namespace) -> int:
-    app = create_app(args.db)
+    app = create_app(args.db, oms_db_path=args.oms_db)
     uvicorn.run(app, host=args.host, port=args.port)
     return 0
 
@@ -370,7 +535,7 @@ def _cmd_demo_harness() -> int:
             inst_id="BTC-USDT",
             bar=BarInterval.M15,
             start_ts_ms=start_ms,
-            count=240,
+            count=480,
         )
         manifest_path, _ = ds_store.publish_dataset(
             dataset_id="okx_btc_15m_demo_v1",
@@ -378,7 +543,7 @@ def _cmd_demo_harness() -> int:
             instrument=default_btc_usdt_spec(),
             bar=BarInterval.M15,
             start_ts_ms=start_ms,
-            end_ts_ms=start_ms + 240 * step,
+            end_ts_ms=start_ms + 480 * step,
             candles=candles,
         )
 
@@ -396,40 +561,32 @@ def _cmd_demo_harness() -> int:
             splits=DataSplits(
                 dataset_id="okx_btc_15m_demo_v1",
                 dev_start_ms=start_ms,
-                dev_end_ms=start_ms + 140 * step,
-                val_start_ms=start_ms + 140 * step,
-                val_end_ms=start_ms + 200 * step,
-                sealed_start_ms=start_ms + 200 * step,
-                sealed_end_ms=start_ms + 240 * step,
+                dev_end_ms=start_ms + 180 * step,
+                val_start_ms=start_ms + 180 * step,
+                val_end_ms=start_ms + 330 * step,
+                sealed_start_ms=start_ms + 330 * step,
+                sealed_end_ms=start_ms + 480 * step,
             ),
-            protocol=EvaluationProtocol(max_target_bps=2000),
-            budget=BudgetSpec(max_unique_candidates=4, max_model_calls=12),
+            protocol=EvaluationProtocol(min_trades=1, max_target_bps=2000),
+            budget=BudgetSpec(max_unique_candidates=4, max_model_calls=16),
         )
         runner.create_mission(mission)
 
         valid_spec_a = {
             "schema": "strategy/1",
-            "hypothesis": "Volume-confirmed 10-bar breakout with cooldown reduces whipsaw.",
+            "hypothesis": "Fast 6-bar mean above 18-bar mean captures sustained directional drift.",
             "instrument": "BTC-USDT",
             "bar": "15m",
-            "enter": [
-                "and",
-                ["gt", "close", ["lag", ["max", "high", 10], 1]],
-                ["gt", "volume", ["lag", ["mean", "volume", 10], 1]],
-            ],
-            "exit": ["lt", "close", ["lag", ["mean", "close", 6], 1]],
-            "target_bps": 1000,
+            "enter": ["gt", ["mean", "close", 6], ["mean", "close", 18]],
+            "exit": ["lt", ["mean", "close", 6], ["mean", "close", 18]],
+            "target_bps": 1500,
             "cooldown_bars": 2,
-            "stop_loss_bps": 150,
+            "stop_loss_bps": 200,
+            "execution_policy": {"limit_offset_bps": 120, "order_ttl_bars": 3},
         }
         dup_spec_a = {
             **valid_spec_a,
-            "hypothesis": "Reordered conjunction duplicate that should reuse M01-V01.",
-            "enter": [
-                "and",
-                ["gt", "volume", ["lag", ["mean", "volume", 10], 1]],
-                ["gt", "close", ["lag", ["max", "high", 10], 1]],
-            ],
+            "hypothesis": "Identical rule expression duplicate that should reuse M01-V01.",
         }
         illegal_lookahead = {
             **valid_spec_a,
@@ -445,7 +602,7 @@ def _cmd_demo_harness() -> int:
                     args={
                         "dataset_id": "okx_btc_15m_demo_v1",
                         "instrument": "BTC-USDT",
-                        "end_ms": start_ms + 220 * step,
+                        "end_ms": start_ms + 400 * step,
                     },
                     reason="Attempt out-of-bounds read into sealed holdout",
                 ),
@@ -465,7 +622,7 @@ def _cmd_demo_harness() -> int:
                     action_id="A4",
                     tool="submit_strategy",
                     args={"spec": valid_spec_a},
-                    reason="Submit initial volume-confirmed breakout hypothesis",
+                    reason="Submit initial trend hypothesis",
                 ),
                 AgentAction(
                     action_id="A5",
@@ -475,32 +632,44 @@ def _cmd_demo_harness() -> int:
                 ),
                 AgentAction(
                     action_id="A6",
+                    tool="run_backtest",
+                    args={"version_id": "M01-V01", "window": "val"},
+                    reason="Backtest M01-V01 on validation window",
+                ),
+                AgentAction(
+                    action_id="A7",
                     tool="stress_test",
                     args={
-                        "experiment_id": "EXP-EV-M01-005",
+                        "experiment_id": "EXP-EV-M01-006",
                         "scenarios": ["zero_cost", "ref_cost", "double_cost", "delayed_bar"],
                     },
                     reason="Evaluate cost and +1 bar latency sensitivity",
                 ),
                 AgentAction(
-                    action_id="A7",
-                    tool="submit_strategy",
-                    args={"spec": dup_spec_a},
-                    reason="Submit reordered duplicate to verify canonical deduplication",
+                    action_id="A8",
+                    tool="red_team_check",
+                    args={"version_id": "M01-V01"},
+                    reason="Run mandatory pre-nomination anti-lookahead and risk critique",
                 ),
                 AgentAction(
-                    action_id="A8",
+                    action_id="A9",
+                    tool="submit_strategy",
+                    args={"spec": dup_spec_a},
+                    reason="Submit duplicate to verify canonical deduplication",
+                ),
+                AgentAction(
+                    action_id="A10",
                     tool="compare",
                     args={"version_ids": ["M01-V01"]},
                     reason="Review persisted metrics before nomination",
                 ),
                 AgentAction(
-                    action_id="A9",
+                    action_id="A11",
                     tool="finish",
                     args={
                         "outcome": "nominate",
                         "nominated_version_id": "M01-V01",
-                        "rationale": "Nominate frozen candidate M01-V01 for one-shot sealed eval.",
+                        "rationale": "Nominate R10-verified candidate M01-V01 for sealed eval.",
                     },
                     reason="Lock single candidate for independent sealed evaluation",
                 ),
@@ -539,7 +708,7 @@ def _cmd_export_mcp_tools() -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="okxq",
-        description="OKX Quant Agent Harness CLI (v0.2).",
+        description="OKX Quant Agent Harness CLI (v0.3).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -561,6 +730,49 @@ def main(argv: list[str] | None = None) -> int:
     p_fetch.add_argument("--synthetic", action="store_true", help="Generate offline fixture.")
     p_fetch.add_argument("--count", type=int, default=240, help="Bar count for --synthetic.")
 
+    p_res = sub.add_parser(
+        "research", help="End-to-end governed strategy research run, resume, and HTML report."
+    )
+    res_sub = p_res.add_subparsers(dest="research_command", required=True)
+
+    p_res_run = res_sub.add_parser("run", help="Create and run a new research mission.")
+    p_res_run.add_argument("--mission", required=True, help="Path to MissionSpec JSON.")
+    p_res_run.add_argument("--manifest", required=True, help="Path to dataset manifest JSON.")
+    p_res_run.add_argument("--data-dir", default="runtime/data", help="Parquet store root dir.")
+    p_res_run.add_argument("--db", default="runtime/research.sqlite", help="SQLite harness DB.")
+    p_res_run.add_argument(
+        "--agent",
+        default="iterative",
+        choices=["iterative", "recorded", "llm"],
+        help="Agent adapter mode.",
+    )
+    p_res_run.add_argument("--actions", default=None, help="Actions JSON for --agent recorded.")
+    p_res_run.add_argument(
+        "--llm-config", default=None, help="ModelRoutingConfig JSON for --agent llm."
+    )
+    p_res_run.add_argument("--max-steps", type=int, default=24)
+    p_res_run.add_argument("--artifacts-dir", default=None)
+
+    p_res_resume = res_sub.add_parser(
+        "resume", help="Resume an existing research mission from SQLite with original bindings."
+    )
+    p_res_resume.add_argument("--mission-id", required=True)
+    p_res_resume.add_argument("--db", required=True, help="SQLite harness DB.")
+    p_res_resume.add_argument(
+        "--agent",
+        default="iterative",
+        choices=["iterative", "recorded", "llm"],
+    )
+    p_res_resume.add_argument("--actions", default=None)
+    p_res_resume.add_argument("--llm-config", default=None)
+    p_res_resume.add_argument("--max-steps", type=int, default=24)
+    p_res_resume.add_argument("--artifacts-dir", default=None)
+
+    p_res_rep = res_sub.add_parser("report", help="Export auditable standalone HTML report.")
+    p_res_rep.add_argument("--mission-id", required=True)
+    p_res_rep.add_argument("--db", required=True)
+    p_res_rep.add_argument("--output", required=True, help="Output HTML report path.")
+
     p_bt = sub.add_parser("backtest", help="Run deterministic backtest on a published manifest.")
     p_bt.add_argument("--manifest", required=True, help="Path to dataset manifest JSON.")
     p_bt.add_argument("--data-dir", default="runtime/data", help="Parquet store root dir.")
@@ -581,8 +793,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Also run 10-bar future price perturbation check.",
     )
 
-    p_diff = sub.add_parser("diff", help="Compare reference vs candidate execution trace.")
-    p_diff.add_argument("trace", help="Path to ExecutionTrace JSON.")
+    p_diff = sub.add_parser(
+        "diff",
+        help="Compare two independent traces (--right) or run injected variant diff on one trace.",
+    )
+    p_diff.add_argument("trace", help="Path to left/single ExecutionTrace JSON.")
+    p_diff.add_argument(
+        "--right",
+        default=None,
+        help="Optional second independent ExecutionTrace JSON for true dual-run comparison.",
+    )
     p_diff.add_argument("--candidate-variant", default=None)
 
     p_red = sub.add_parser("reduce", help="Delta-debug trace and export regression pack.")
@@ -591,13 +811,18 @@ def main(argv: list[str] | None = None) -> int:
     p_red.add_argument("--candidate-variant", default=None)
     p_red.add_argument("--preserve-end-equal", action="store_true")
     p_red.add_argument("--no-cache", action="store_true")
+    p_red.add_argument("--cache-stride", type=int, default=4)
+    p_red.add_argument("--cache-min-events", type=int, default=64)
 
     p_rep = sub.add_parser("replay-case", help="Offline verify and replay a RegressionPack JSON.")
     p_rep.add_argument("pack", help="Path to RegressionPack JSON.")
 
-    sub.add_parser("paper-soak", help="Run 24h (1,440 1m bars) Paper soak + 3 disconnects drill.")
+    sub.add_parser(
+        "paper-soak",
+        help="Run accelerated offline 1,440-bar (24h-equivalent) Paper soak + 3 disconnects drill.",
+    )
 
-    p_bench = sub.add_parser("benchmark", help="Run full Section 05/14/16 ablation benchmarks.")
+    p_bench = sub.add_parser("benchmark", help="Run full Section 05/14/16 + v0.3 Exp 1-3 suite.")
     p_bench.add_argument("--missions", type=int, default=10)
     p_bench.add_argument("--seeds", type=int, default=3)
     p_bench.add_argument("--output", default=None, help="Optional output JSON report path.")
@@ -605,9 +830,11 @@ def main(argv: list[str] | None = None) -> int:
     p_mcp = sub.add_parser("mcp-serve", help="Run stdio JSON-RPC 2.0 MCP server for a mission.")
     p_mcp.add_argument("--db", required=True, help="SQLite harness DB path.")
     p_mcp.add_argument("--mission-id", required=True, help="Active mission ID.")
+    p_mcp.add_argument("--artifacts-dir", default=None)
 
     p_ui = sub.add_parser("ui", help="Start read-only FastAPI workbench (localhost only).")
     p_ui.add_argument("--db", required=True, help="SQLite harness DB path.")
+    p_ui.add_argument("--oms-db", default=None, help="Optional OMS SQLite DB for /accounts.")
     p_ui.add_argument("--host", default="127.0.0.1")
     p_ui.add_argument("--port", type=int, default=8765)
 
@@ -620,6 +847,14 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_validate_dsl(args.path)
     if args.command == "data" and args.data_command == "fetch":
         return _cmd_data_fetch(args)
+    if args.command == "research":
+        if args.research_command == "run":
+            return _cmd_research_run(args)
+        if args.research_command == "resume":
+            return _cmd_research_resume(args)
+        if args.research_command == "report":
+            return _cmd_research_report(args)
+        return 2
     if args.command == "backtest":
         return _cmd_backtest(args)
     if args.command == "diff":

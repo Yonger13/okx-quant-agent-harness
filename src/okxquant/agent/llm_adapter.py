@@ -84,6 +84,18 @@ class OpenAICompatibleLlmAdapter:
         self._on_archive = on_archive
         self._archives: list[LlmCallArchive] = []
         self._step_counter = 0
+        self._reserve_fn: Callable[[str], str | None] | None = None
+        self._settle_fn: Callable[[str, int, int, float, str], None] | None = None
+
+    def bind_budget_gate(
+        self,
+        *,
+        reserve_fn: Callable[[str], str | None],
+        settle_fn: Callable[[str, int, int, float, str], None],
+    ) -> None:
+        """Bind Harness atomic pre-request budget reservation to reasoning/summarizer/retries."""
+        self._reserve_fn = reserve_fn
+        self._settle_fn = settle_fn
 
     @property
     def archives(self) -> tuple[LlmCallArchive, ...]:
@@ -127,6 +139,11 @@ class OpenAICompatibleLlmAdapter:
         sampling = {"temperature": cfg.temperature, "max_tokens": cfg.max_tokens}
         t0 = time.perf_counter()
         call_id = f"LLM-{uuid.uuid4().hex[:10]}"
+        budget_req_id: str | None = None
+        if self._reserve_fn is not None:
+            budget_req_id = self._reserve_fn(role.value)
+            if budget_req_id is None:
+                raise LlmAdapterError("BUDGET_EXHAUSTED: model call quota reached before request")
 
         try:
             with httpx.Client(
@@ -139,6 +156,9 @@ class OpenAICompatibleLlmAdapter:
                 data = resp.json()
         except Exception as exc:
             latency_ms = (time.perf_counter() - t0) * 1000.0
+            if self._settle_fn is not None and budget_req_id is not None:
+                st = "unknown" if isinstance(exc, httpx.TimeoutException) else "failed"
+                self._settle_fn(budget_req_id, 0, 0, 0.0, st)
             record = LlmCallArchive(
                 call_id=call_id,
                 mission_id=mission_id,
@@ -165,6 +185,10 @@ class OpenAICompatibleLlmAdapter:
             (prompt_tokens / 1000.0) * cfg.input_cost_per_1k_usd
             + (completion_tokens / 1000.0) * cfg.output_cost_per_1k_usd
         )
+        if self._settle_fn is not None and budget_req_id is not None:
+            self._settle_fn(
+                budget_req_id, prompt_tokens, completion_tokens, round(est_cost, 6), "settled"
+            )
         record = LlmCallArchive(
             call_id=call_id,
             mission_id=mission_id,
@@ -225,7 +249,12 @@ class OpenAICompatibleLlmAdapter:
         tools: list[dict[str, Any]],
     ) -> AgentAction | None:
         mission_id = str(context.get("mission_id", "unknown"))
-        compact_ctx = self._maybe_compress_context(mission_id, context)
+        try:
+            compact_ctx = self._maybe_compress_context(mission_id, context)
+        except LlmAdapterError as exc:
+            if "BUDGET_EXHAUSTED" in str(exc):
+                return None
+            raise
         sys_prompt, sys_hash = build_research_system_prompt()
         self._step_counter += 1
 
@@ -245,13 +274,18 @@ class OpenAICompatibleLlmAdapter:
 
         last_err: Exception | None = None
         for attempt in range(self._max_parse_retries + 1):
-            raw_content, record = self._invoke_chat(
-                mission_id=mission_id,
-                role=ModelRole.REASONING,
-                cfg=self._routing.reasoning,
-                messages=messages,
-                prompt_hash=sys_hash,
-            )
+            try:
+                raw_content, record = self._invoke_chat(
+                    mission_id=mission_id,
+                    role=ModelRole.REASONING,
+                    cfg=self._routing.reasoning,
+                    messages=messages,
+                    prompt_hash=sys_hash,
+                )
+            except LlmAdapterError as exc:
+                if "BUDGET_EXHAUSTED" in str(exc):
+                    return None
+                raise
             try:
                 parsed = _extract_json_object(raw_content)
                 if "action_id" not in parsed or not parsed["action_id"]:

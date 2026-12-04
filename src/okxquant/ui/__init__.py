@@ -1,5 +1,5 @@
-"""Read-only FastAPI research workbench UI (missions, version tree, strategy cards)."""
+"""Read-only FastAPI research workbench UI (missions, DSL diffs, evidence, accounts)."""
 
-from okxquant.ui.app import create_app
+from okxquant.ui.app import compute_spec_diff, create_app, render_mission_report_html
 
-__all__ = ["create_app"]
+__all__ = ["compute_spec_diff", "create_app", "render_mission_report_html"]

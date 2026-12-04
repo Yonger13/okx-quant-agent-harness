@@ -72,7 +72,10 @@ class HarnessMcpServer:
                 args=raw_args,
                 reason=f"MCP tools/call invocation for {tool_name}",
             )
-            result = self._runner.execute_action(self._mission_id, action)
+            # External MCP clients manage their own LLM; server tracks visible tool actions
+            result = self._runner.execute_action(
+                self._mission_id, action, count_model_call=False
+            )
             is_error = result.status is not ToolStatus.OK
             return {
                 "jsonrpc": "2.0",

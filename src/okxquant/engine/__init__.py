@@ -1,6 +1,12 @@
 """Deterministic event-driven backtest engine, stress tests, and anti-lookahead checks."""
 
 from okxquant.engine.backtest import BacktestEngine
+from okxquant.engine.fill_model import (
+    FILL_MODEL_VERSION,
+    LimitFillSimulator,
+    RestingOrderView,
+    SimulatedFillDecision,
+)
 from okxquant.engine.models import (
     BacktestConfig,
     BacktestMetrics,
@@ -24,9 +30,13 @@ __all__ = [
     "BacktestMetrics",
     "BacktestResult",
     "EquityPoint",
+    "FILL_MODEL_VERSION",
     "FeeCurrencyMode",
+    "LimitFillSimulator",
     "LookaheadCheckResult",
     "OrderStatus",
+    "RestingOrderView",
+    "SimulatedFillDecision",
     "SimulatedOrder",
     "StressScenarioResult",
     "StressSuiteReport",

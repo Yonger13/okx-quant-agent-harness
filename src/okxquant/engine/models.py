@@ -112,3 +112,4 @@ class BacktestResult(BaseModel):
     equity_curve: tuple[EquityPoint, ...]
     ledger_state_hash: str
     normalized_output_hash: str
+    fill_model_version: str = "bar-close-v2"

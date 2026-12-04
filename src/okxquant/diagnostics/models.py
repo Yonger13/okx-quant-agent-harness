@@ -1,4 +1,4 @@
-"""Structured models for deterministic event replay, divergence localization, and packs."""
+"""Structured models for injected & independent dual-run replay diagnostics (R06, R13)."""
 
 from __future__ import annotations
 
@@ -23,6 +23,21 @@ class DiffOutcome(StrEnum):
     INTERNAL_DIFFERENCE = "internal-difference"
     INSUFFICIENT_EVIDENCE = "insufficient-evidence"
     INVALID = "invalid"
+
+
+class DiagnosticMode(StrEnum):
+    """Explicitly separates single-trace variant injection from independent dual-run diffs."""
+
+    INJECTED = "injected"
+    DUAL_RUN = "dual_run"
+
+
+class MinimalityStatus(StrEnum):
+    """Honest reducer completion status (fixes R13)."""
+
+    VERIFIED_1_MINIMAL = "verified_1_minimal"
+    REDUCIBLE = "reducible"
+    UNVERIFIED_BUDGET_EXHAUSTED = "unverified_budget_exhausted"
 
 
 class TraceEvent(BaseModel):
@@ -51,7 +66,7 @@ class ExecutionTrace(BaseModel):
 
     schema_version: str = "okx-trace/2"
     run_id: str = Field(min_length=1)
-    engine_version: str = "0.2.0"
+    engine_version: str = "0.3.0"
     complete: bool = True
     missing_ranges: tuple[str, ...] = Field(default=())
     initial_balances: dict[str, str] = Field(default_factory=lambda: {"USDT": "1000"})
@@ -74,10 +89,11 @@ class FirstDivergence(BaseModel):
 
 
 class DiffReport(BaseModel):
-    """Read-only comparison report between a reference execution and a candidate execution."""
+    """Read-only comparison report explicitly tagged by diagnostic mode (injected vs dual_run)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    mode: DiagnosticMode = DiagnosticMode.INJECTED
     outcome: DiffOutcome
     first: FirstDivergence | None = None
     end_diff: bool | None = None
@@ -90,7 +106,7 @@ class DiffReport(BaseModel):
 
 
 class AlignmentReport(BaseModel):
-    """Cross-stream alignment summary between independent captures (e.g., Paper vs Demo)."""
+    """Cross-stream alignment summary between independent captures (e.g., Backtest vs Paper)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -103,7 +119,7 @@ class AlignmentReport(BaseModel):
 
 
 class ReductionResult(BaseModel):
-    """Output of dependency-aware Delta Debugging trace minimization."""
+    """Output of dependency-aware Delta Debugging trace minimization with honest status (R13)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -111,6 +127,8 @@ class ReductionResult(BaseModel):
     retained_event_count: int = Field(ge=0)
     retained_event_ids: tuple[str, ...]
     irreducible: bool
+    minimality_status: MinimalityStatus = MinimalityStatus.VERIFIED_1_MINIMAL
+    stop_reason: str = "verified_1_minimal"
     preserve_end_equal: bool = False
     trials: int = Field(ge=0)
     skipped_invalid_candidates: int = Field(default=0, ge=0)
@@ -125,11 +143,14 @@ class RegressionPack(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    schema_version: str = "okx-regression-pack/2"
+    schema_version: str = "okx-regression-pack/3"
+    mode: DiagnosticMode = DiagnosticMode.INJECTED
     trace_sha256: str = Field(min_length=64, max_length=64)
     reference_variant: str = "reference"
     candidate_variant: str
     signature: FirstDivergence
     expected_reference_end: dict[str, Any]
     trace: ExecutionTrace
+    right_trace: ExecutionTrace | None = None
+    replay_command: str = "okxq replay-case <pack.json>"
     notes: str = ""

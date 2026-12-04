@@ -365,10 +365,12 @@ def test_okx_demo_adapter_isolation_rate_limiter_and_reconciler(tmp_path: Path) 
 
 def test_section05_fault_attribution_ablation_proves_diagnostic_gain() -> None:
     res = run_fault_attribution_ablation()
-    aware = res["fault_aware_agent"]
-    blind = res["no_diagnostics_agent"]
+    assert res["execution_mode"] == "deterministic_rule_scripted"
+    aware = res["groups"]["fault_aware_rule_agent"]
+    blind = res["groups"]["no_diagnostics_rule_agent"]
     assert aware["fault_isolation_rate"] == 1.0
-    assert aware["false_positive_rate"] == 0.0
-    assert aware["erroneous_strategy_mutations_under_fault"] == 0
+    assert aware["normal_false_halt_rate"] == 0.0
+    assert aware["incomplete_capture_pause_rate"] == 1.0
+    assert aware["semantic_mis_mutation_count"] == 0
     assert blind["fault_isolation_rate"] == 0.0
-    assert blind["erroneous_strategy_mutations_under_fault"] > 0
+    assert blind["semantic_mis_mutation_count"] > 0

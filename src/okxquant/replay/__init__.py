@@ -1,6 +1,7 @@
-"""Dependency-aware Delta Debugging trace reducer and offline regression pack replay."""
+"""Dependency-aware Delta Debugging reducer, honest minimality status (R13), and dual packs."""
 
 from okxquant.replay.reducer import (
+    export_dual_run_regression_pack,
     export_regression_pack,
     reduce_trace,
     replay_regression_pack,
@@ -8,6 +9,7 @@ from okxquant.replay.reducer import (
 )
 
 __all__ = [
+    "export_dual_run_regression_pack",
     "export_regression_pack",
     "reduce_trace",
     "replay_regression_pack",

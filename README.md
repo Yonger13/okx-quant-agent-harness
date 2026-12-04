@@ -2,52 +2,52 @@
 
 [![Offline CI](https://github.com/Yonger13/okx-quant-agent-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/Yonger13/okx-quant-agent-harness/actions/workflows/ci.yml)
 
-面向 **AI 自主策略研究、确定性验证与模拟交易** 的全栈量化运行框架（Python 3.12+，`v0.2.0`）。
+面向 **AI 自主策略研究、确定性验证与模拟交易** 的全栈量化运行框架（Python 3.12+，`v0.3.0`）。
 
 项目同时面向两个目标设计：
-- **AI Agent Harness + Quant Infra 工程作品集**：把研究 Agent 约束在受控 DSL、预算账本、一次性封存集与 MCP 服务端工具边界内，并构建了从 **OMS/账本对账故障 → Delta Debugging 最小回归包 → 阻断错误策略调参** 的完整闭环。
-- **长期可扩展的个人量化底座**：回测、Paper 与 OKX Demo 引擎共享同一套原生 `Strategy` 协议、多周期行情（`1m/5m/15m/1h/4h`）、`Decimal` 多币种精确账本、风控链与崩溃安全 OMS，随时可接入个人手写 Python/ML 策略。
+- **AI Agent Harness + Quant Infra 工程作品集**：把研究 Agent 约束在受控 `strategy/1` DSL、原子预留预算账本、R10 提名证据门禁、一次性封存集与跨进程一致的 MCP 工具边界内，并打通 **OMS/账本崩溃安全事务 → 独立双轨迹差异定位 → Delta Debugging 最小回归包 → 阻断受污染策略修订** 的完整闭环。
+- **长期可扩展的个人量化底座**：回测、Paper 与 OKX Demo 引擎共享同一套原生 `Strategy` 协议、共享 `LimitFillSimulator`（`bar-close-v2` 成交量上限/部分成交/FIFO/TTL）、`Decimal` 多币种精确账本、多来源停机隔离风控链与 SQLite 单事务 OMS，随时可接入个人手写 Python/ML 策略。
 
-> **安全与范围边界**：当前版本仅覆盖历史回测（Backtest）、本地实时模拟（Paper）和 OKX 模拟盘（Demo，强制 `x-simulated-trading: 1`），**不包含真实资金实盘下单**。离线基准测试不构成真实市场盈利承诺。
+> **安全与诚实口径边界**：当前版本仅覆盖历史回测（Backtest）、本地离线/实时模拟（Paper）和 OKX 模拟盘（Demo，强制 `x-simulated-trading: 1`），**不包含真实资金实盘下单**。离线基准数据均明确区分脚本/规则基线与待测真实 LLM 组、区分加速离线回放与待测 24h 墙钟观察，不构成实盘盈利承诺。
 
 ---
 
 ## 总体架构
 
 ```text
-User Mission ──▶ Harness (Protocol Lock / Budget / SQLite WAL / MCP Server / Read-Only UI)
+User Mission ──▶ Harness (Protocol Lock / Atomic Budget / Mission Bindings / Evidence Store / MCP / Read-Only UI)
                      │                                            ▲
-                     ▼                                            │ Observations, Behavioral Dedup,
-         Research Agent (LLM Routing)                             │ Branch Scheduler & Reliability Scorecard
+                     ▼                                            │ Rich Observations, Compiler Errors,
+         Research Agent (LLM Routing / Recorded / Rule)           │ Parent DSL Diff & Reliability Scorecard
                      │                                            │
                      ▼                                            │
          strategy/1 DSL Compiler ──(AST caps / no-lag / hash)──▶ Native Strategy Protocol
-                                                                 (DSL & custom Python/ML)
-                                                                      │
+                                                                  (DSL & custom Python/ML)
+                                                                       │
                      ┌────────────────────────────────────────────────┴───────────────┐
                      ▼                                                                ▼
-         Backtest Engine & Sealed Evaluator                              Live WS Ingestor + Risk + Crash-Safe OMS
-         (Stress Suite / Anti-Lookahead / Releases)                      (Paper 24h Engine / OKX Demo Reconciler)
+         Backtest Engine & Sealed Evaluator                              Live WS Ingestor + Multi-Source Halt Risk
+         (Shared LimitFillSimulator / Bound Certs / Releases)            + Single-TX SQLite OMS/Ledger (Paper / Demo)
                      │                                                                │
                      └──────────────────▶ Exact Decimal Ledger ◀──────────────────────┘
                                                    │
                                                    ▼
-                            Replay-Diff Diagnostics + Prefix Checkpoint Cache + Delta Debugging
+                  Independent Dual-Run Diff + Prefix-Trie Adaptive CheckpointCache + Delta Debugging
 ```
 
 ---
 
-## 实测结果摘要（全部可离线一键复现）
+## `v0.3.0` 实测结果摘要（全部可离线一键复现）
 
-详细数据与方法见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 与原始结果 [docs/benchmarks_results.json](docs/benchmarks_results.json)：
+详细方法、旧版口径修正说明与分项数据见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 与 [docs/benchmarks_results.json](docs/benchmarks_results.json)：
 
-| 验证维度 | 关键实测指标 | 说明 |
+| 验证维度 | 关键实测指标 | 范围与诚实边界 |
 |---|---|---|
-| **代码与类型质量** | `ruff` 0 告警 · `mypy --strict` 63 文件 0 错误 · `pytest` **34/34 通过** | 覆盖单元、契约、回放与故障注入四类测试 |
-| **回放差异诊断留出集（70 例）** | 事件+阶段联合命中 **100%**（50/50） · 误报 **0%**（0/20） · 回归包重放 **100%** | 仅比终态仅检出 80%（漏掉全部 10 例暂态 OMS 回退） |
-| **Delta Debugging + 检查点缓存** | 依赖剪枝减少 **38.9%** 尝试（226→138） · 缓存减少 **45.01%** 重放事件（822→452） | 108 次缓存命中，与全量重放输出 **100% 一致** |
-| **故障归因消融（10 隐藏标签任务）** | 故障隔离率 **100%**（6/6） · 误停 **0%** · 错误改策略 **0 次**（对照组 **48 次**） | 模型调用减少 **47.5%**（42 vs 80） |
-| **24h Paper 稳定性与断线演练** | **1,440 根 1m K 线** · **3/3 次断线恢复** · 9 根重叠补缺不发过时单 · 账务违背 **0** | 自动录制完整 `ExecutionTrace` |
+| **代码、类型与回归门禁** | `ruff` 0 告警 · `mypy --strict` 64 文件 0 错误 · `pytest` **49/49 通过** | 含 **R01–R13 逐条回归 + 正常对照** 与 **4 处真实子进程 `os._exit` 崩溃恢复测试** |
+| **实验二：独立双轨迹诊断（Backtest vs Paper）** | 联合命中 **100%**（12/12） · 误报 **0%**（0/9） · 导出/重放 **100%**（12/12） | 含纯回测/Paper 一致性（3/3）、终态一致暂态回退（3/3）及未调试复合故障（3/3）；与单轨迹注入（50/50）分列 |
+| **实验一：故障归因消融（20 配对任务）** | 故障隔离 **100%**（4/4） · 语义误改 **0%**（0/4 vs 4/4） · 正常误停 **0%**（0/8） · 缺证暂停 **100%**（4/4） | 离线规则基线（工具动作 168 vs 240）；**真实 LLM 同模型对照组待注入 API Key 后补测** |
+| **实验三：Prefix-Trie 自适应缓存剖析** | 短轨迹（17 事件）自动跳过 **10.06 ms**（17.7 KB）；长轨迹（136 事件）P50 **29.85 ms（-15.4%）** / 重放事件 **-46.9%** | 5 轮交替计时 + `tracemalloc` 独立测量；输出与禁用缓存 **100% 位级一致** |
+| **加速离线 Paper 断线恢复演练** | **1,440 根合成 1m K 线** · **3/3 次断线恢复** · 账务违背 **0** · 独立轨迹重放与终态 SHA-256 完全一致 | 加速离线演练；**真实连续 24 小时墙钟观察与实网 Demo 联调待测** |
 
 ---
 
@@ -56,35 +56,51 @@ User Mission ──▶ Harness (Protocol Lock / Budget / SQLite WAL / MCP Server
 环境要求：Python 3.12+，推荐使用 [`uv`](https://docs.astral.sh/uv/)。
 
 ```bash
-# 1. 安装依赖（含开发与测试工具）
-uv sync --extra dev
+# 1. 安装锁定依赖（含开发与测试工具）
+uv sync --frozen --extra dev
 
-# 2. 运行全量质量门禁（单元测试 / 契约测试 / 回放测试 / 故障注入 + 严格类型与代码规范）
-uv run pytest -v
-uv run ruff check src tests
-uv run mypy
+# 2. 运行全量质量门禁（49 项单测/契约/回放/R01-R13/子进程崩溃恢复 + 严格类型与代码规范）
+uv run --frozen pytest -v tests
+uv run --frozen ruff check src tests
+uv run --frozen mypy
 
 # 3. 离线体验核心功能
-uv run okxq validate-dsl configs/sample_strategy.json
-uv run okxq demo-ledger
-uv run okxq demo-harness
-uv run okxq paper-soak
+uv run --frozen okxq validate-dsl configs/sample_strategy.json
+uv run --frozen okxq demo-ledger
+uv run --frozen okxq demo-harness
+uv run --frozen okxq paper-soak
 
-# 4. 体验 Python 版暂态故障差异定位、Delta Debugging 缩减与离线回归包重放
-uv run okxq diff configs/sample_transient_trace.json
-uv run okxq reduce configs/sample_transient_trace.json --output runtime/pack.json --preserve-end-equal
-uv run okxq replay-case runtime/pack.json
+# 4. 体验研究任务运行、跨进程恢复、独立 HTML 报告与只读工作台
+#    okxq research run --mission <mission.json> --manifest <manifest.json> --db runtime/research.sqlite --agent iterative
+#    okxq research resume --mission-id M01 --db runtime/research.sqlite
+#    okxq research report --mission-id M01 --db runtime/research.sqlite --output runtime/report.html
+#    okxq ui --db runtime/research.sqlite --oms-db runtime/oms.sqlite
 
-# 5. 一键复现全套消融与留出集基准实验
-uv run okxq benchmark --missions 10 --seeds 3
+# 5. 体验单轨迹/双轨迹差异定位、诚实极小性缩减与离线回归包重放
+uv run --frozen okxq diff configs/sample_transient_trace.json
+# 双轨迹独立比对：okxq diff left_trace.json --right right_trace.json
+uv run --frozen okxq reduce configs/sample_transient_trace.json --output runtime/pack.json --preserve-end-equal
+uv run --frozen okxq replay-case runtime/pack.json
 
-# 6. 生成离线 Parquet 数据集并运行确定性回测 + 成本压力测试 + 防前视检验
-uv run okxq data fetch --synthetic --dataset-id sample_btc_15m --bar 15m --count 240
-uv run okxq backtest --manifest runtime/data/manifests/sample_btc_15m.json --strategy configs/sample_strategy.json --stress --check-lookahead
-
-# 7. 查看 MCP 工具 Schema（或通过 `okxq mcp-serve` / `okxq ui` 启动本地 MCP 与只读工作台）
-uv run okxq export-mcp-tools
+# 6. 一键复现完整 v0.3.0 基准与剖析套件（实验一/二/三 + 策略搜索 + 加速 Paper 演练）
+uv run --frozen okxq benchmark --missions 10 --seeds 3 --output docs/benchmarks_results.json
 ```
+
+---
+
+## 核心工程特性（`v0.3.0` 重点加固）
+
+1. **交易与账务安全（R01–R04）**：
+   - `RiskEngine` 多来源停机表（`MANUAL` / `RECONCILER` / `DRAWDOWN_BREAKER` / `REJECTION_BREAKER` / `OMS_CONFLICT`），对账完成仅释放本次对账实例，永不覆盖手动停机或熔断，且停机原因持久化至 SQLite。
+   - `OrderManager` 将订单表、余额表、分录流水、去重集合与原始回报合并进同一 SQLite `BEGIN IMMEDIATE` 事务；超额成交或同键冲突成交在提交前由影子账本原子回滚；进程重启自动重建冻结余额与已见成交；终态 `FILLED` 永不回退并锁定准备金直至全量成交结算。
+2. **评估与发布防篡改（R05、R10）**：
+   - 提名必须同时具备有效 `dev`、`val`、必跑成本压力测试与通过的 `red_team_check`（受污染证据自动阻断提名）。
+   - `EvaluationProtocol` 锁定收益阈值与必查项；必查项为 `NOT_RUN` 时绝不放行；`EvaluationCertificate` 通过 `certificate_sha256` 绑定策略/数据/协议/引擎版本哈希；`ReleaseRegistry` 拒绝一切未评估工作副本修改。
+3. **统一成交模型与独立双轨迹诊断（R06、R11–R13）**：
+   - Backtest 与 Paper 共用 `LimitFillSimulator`（`bar-close-v2`），严格执行 Bar 成交量上限、部分成交、FIFO 与 TTL；Paper 冻结精确开账快照并支持独立轨迹重放还原。
+   - `compare_runs(left, right)` 对两份独立录制对称比对 `input → strategy → risk → oms → merge → ledger`；缩减器在预算耗尽时诚实返回 `unverified_budget_exhausted`（`irreducible=False`）。
+4. **AI 闭环可用性与硬预算（R07–R09）**：
+   - 上下文注入受限观测摘要、具体编译/校验错误位置、失败历史与父策略完整规则，并提供只读 `get_evidence`；模型调用、摘要与 JSON 解析重试在 HTTP 请求前原子预留预算（上限 1 时绝不发出第 2 次请求）；`HarnessRunner.from_db` 打通 CLI 与跨进程 `okxq mcp-serve` 的数据集和轨迹自动加载。
 
 ---
 
@@ -94,43 +110,44 @@ uv run okxq export-mcp-tools
 .
 ├── src/okxquant/
 │   ├── domain/          # Decimal 强类型领域模型、多周期 BarInterval、ExecutionPolicy、ReplayClock
-│   ├── ledger/          # 多币种精确账本、冻结/解冻、USDT/BTC 扣费、跨流幂等与不变量自检
-│   ├── market/          # OKX v5 历史回溯、冲突/缺口校验、原子 SHA-256 Parquet、WS 实时断线补缺
+│   ├── ledger/          # 多币种精确账本、影子结构克隆、冲突成交检测、USDT/BTC 扣费与不变量自检
+│   ├── market/          # OKX v5 历史回溯、原子 Parquet SHA-256 清单、WS 实时断线补缺
 │   ├── strategy/        # 原生 Strategy 协议 + NoTrade / BuyAndHold / SMA 5-20 基准
-│   ├── spec/            # strategy/1 DSL Schema 与 AlphaAgent AST 复杂度上限定义
-│   ├── compiler/        # 静态类型检查、禁止负滞后前视、交换律规范化哈希与编译器
-│   ├── engine/          # 确定性事件驱动回测引擎、成本/延迟压力测试与未来扰动防前视校验
-│   ├── agent/           # OpenAI 兼容强/轻模型路由适配器、调用归档与对照基准 Agent
-│   ├── memory/          # dev 窗口行为相似度去重、假设-规则对齐检查与 RD-Agent 分支调度器
-│   ├── harness/         # 任务状态机、MCP 兼容 ToolRegistry、预算截断与三层可靠性评分卡
-│   ├── evaluation/      # 提名红队自检闸门与独立一次性封存终评器（EvaluationCertificate）
-│   ├── registry/        # SHA-256 防篡改策略发布包与 Paper → Demo 晋升校验
-│   ├── mcp/             # 复用服务端约束的 JSON-RPC 2.0 本地 stdio MCP Server
-│   ├── ui/              # 只读本地 FastAPI 任务工作台与策略卡页面（默认仅监听 127.0.0.1）
-│   ├── risk/            # 第 11 节全链路风控、精确边界判定、回撤/连拒熔断与紧急停止
-│   ├── oms/             # SQLite 崩溃安全 OMS（传输态/交易所态分离、防暂态回退、迟到成交补账）
-│   ├── execution/       # Paper 实时/24h 压测引擎 & OKX Demo 区域隔离/HMAC 签名/限流适配器
-│   ├── reconcile/       # 第 12 节启动与重连协议（私有 WS 缓冲 + REST 挂单/成交归并 + 余额收敛）
-│   ├── diagnostics/     # 多阶段逐事件差异引擎、跨流业务意图对齐与前缀检查点缓存
-│   ├── replay/          # 依赖感知 Delta Debugging 缩减与 SHA-256 离线回归包重放
-│   ├── benchmarks/      # 第 05/14/16 节全套消融与留出集基准执行器
-│   ├── storage/         # SQLite WAL 存储（missions / versions / tool_calls / experiments / holdout locks）
-│   └── cli/             # `okxq` 命令行入口
+│   ├── spec/            # strategy/1 DSL Schema 与 AlphaAgent AST 复杂度上限
+│   ├── compiler/        # 静态类型检查、禁负滞后前视、交换律规范化哈希编译器
+│   ├── engine/          # 共享 LimitFillSimulator (bar-close-v2)、回测引擎、压力测试与防前视校验
+│   ├── agent/           # OpenAI 兼容强/轻模型路由（绑定原子预算门禁）与对照基准 Agent
+│   ├── memory/          # dev 行为相似度去重、假设-规则对齐与 RD-Agent 分支调度器
+│   ├── harness/         # 任务状态机、R07 观测上下文、R08 原子预留、R09 跨进程加载与 R10 证据门禁
+│   ├── evaluation/      # 红队自检与带全摘要绑定 (certificate_sha256) 的一次性封存终评器
+│   ├── registry/        # SHA-256 防篡改策略发布包（核验策略规范哈希与证书摘要）
+│   ├── mcp/             # 复用 HarnessRunner.from_db 约束的 JSON-RPC 2.0 stdio MCP Server
+│   ├── ui/              # 只读 FastAPI 工作台（父子 DSL 差异、证据状态、独立 /accounts 账户只读页与 HTML 报告）
+│   ├── risk/            # 多来源停机隔离、精确边界判定与回撤/连拒熔断
+│   ├── oms/             # 单事务 SQLite OMS+Ledger+HaltStore（崩溃恢复、终态不可回退）
+│   ├── execution/       # 共享成交模型的 Paper 引擎 & OKX Demo 区域隔离/HMAC 签名/限流适配器
+│   ├── reconcile/       # 启动与重连协议（仅释放自身对账实例停机 + WS/REST 归并 + 余额收敛）
+│   ├── diagnostics/     # 独立双轨迹比对 compare_runs、单轨迹注入比对与 Prefix-Trie 自适应 CheckpointCache
+│   ├── replay/          # 诚实极小性 Delta Debugging 与单/双轨迹 SHA-256 离线回归包重放
+│   ├── benchmarks/      # 实验一（归因）、实验二（双轨迹）、实验三（缓存剖析）与策略搜索/Paper 演练
+│   ├── storage/         # SQLite WAL 存储（missions / bindings / evidence / traces / budget_requests / locks）
+│   └── cli/             # `okxq` 命令行入口（含 research run / resume / report、diff --right、mcp-serve、ui）
 ├── tests/
 │   ├── unit/            # 账本、DSL 编译、行情、回测、LLM 路由与记忆单测
-│   ├── contract/        # Harness 边界、崩溃恢复、独立终评、发布包、MCP 与 FastAPI UI 契约测试
-│   ├── replay/          # 暂态回退缩减、检查点缓存、跨流对齐与 70 例留出集验收测试
-│   └── fault/           # 风控边界、OMS 崩溃恢复、24h Paper 断线压测、OKX Demo 对账与归因消融测试
+│   ├── contract/        # Harness 边界、独立终评、发布包、MCP 与 FastAPI UI 契约测试
+│   ├── replay/          # 暂态回退缩减、检查点缓存、跨流对齐与留出集验收测试
+│   └── fault/           # R01-R13 逐条回归、4 处子进程崩溃恢复、风控/OMS/Demo 对账与实验验证测试
 ├── configs/             # 示例策略 DSL 与暂态故障追踪样例
-├── docs/                # 执行计划 (EXECUTION_PLAN.md) 与基准实测报告 (BENCHMARKS.md)
-├── experiments/         # 早期 Node.js 离线差异回放概念验证原型（已由 Python 正式模块接管）
-└── OKX量化系统全项目规划.md / .html
+├── docs/                # 执行计划 (EXECUTION_PLAN.md)、基准报告 (BENCHMARKS.md) 与新旧 JSON 快照
+├── experiments/         # 早期 Node.js 概念验证原型
+└── OKX量化系统全项目规划.md / OKX量化Agent改进方案.md
 ```
 
 ---
 
 ## 文档索引
 
-- 完整系统架构设计：[OKX量化系统全项目规划.md](OKX量化系统全项目规划.md)（交互演示版：[OKX量化系统全项目规划.html](OKX量化系统全项目规划.html)）
-- 分阶段执行计划与完成清单：[docs/EXECUTION_PLAN.md](docs/EXECUTION_PLAN.md)
-- 实测消融与留出集评测报告：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)
+- 完整系统架构设计：[OKX量化系统全项目规划.md](OKX量化系统全项目规划.md)（交互版：[OKX量化系统全项目规划.html](OKX量化系统全项目规划.html)）
+- `v0.3.0` 审查与改进方案：[OKX量化Agent改进方案.md](OKX量化Agent改进方案.md)
+- 分阶段执行计划与验收清单：[docs/EXECUTION_PLAN.md](docs/EXECUTION_PLAN.md)
+- 实测消融、双轨迹泛化与缓存剖析报告：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)

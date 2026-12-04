@@ -18,6 +18,7 @@ from okxquant.harness import (
     EvaluationProtocol,
     HarnessRunner,
     MissionSpec,
+    ToolStatus,
 )
 from okxquant.market import (
     ParquetDatasetStore,
@@ -53,29 +54,35 @@ def test_sealed_evaluator_red_team_gate_and_release_promotion(tmp_path: Path) ->
     ds_store = ParquetDatasetStore(tmp_path / "data")
     step = BarInterval.M15.duration_ms
     start = 1_735_689_600_000
-    candles = generate_synthetic_candles(bar=BarInterval.M15, start_ts_ms=start, count=240)
+    candles = generate_synthetic_candles(bar=BarInterval.M15, start_ts_ms=start, count=480)
     manifest_path, manifest = ds_store.publish_dataset(
         dataset_id="btc_15m_eval_v1",
         env="synthetic",
         instrument=default_btc_usdt_spec(),
         bar=BarInterval.M15,
         start_ts_ms=start,
-        end_ts_ms=start + 240 * step,
+        end_ts_ms=start + 480 * step,
         candles=candles,
     )
 
     spec_obj = StrategySpec.model_validate(_breakout_spec())
     compiled = compile_strategy_spec(spec_obj)
-    protocol = EvaluationProtocol(min_trades=1, max_target_bps=2000, max_drawdown_bps=2000)
+    protocol = EvaluationProtocol(
+        min_trades=1,
+        max_target_bps=2000,
+        max_drawdown_bps=2000,
+        min_sealed_net_return_bps=-500,
+    )
 
     # Pre-nomination red-team gate on validation slice
     redteam = run_red_team_gate(
         strategy=compiled,
-        candles=candles[120:180],
+        candles=candles[180:330],
         instrument=manifest.instrument,
         protocol=protocol,
     )
     assert redteam.lookahead_passed is True
+    assert redteam.passed is True
 
     db_path = tmp_path / "eval.db"
     store = SQLiteHarnessStore(db_path)
@@ -87,11 +94,11 @@ def test_sealed_evaluator_red_team_gate_and_release_promotion(tmp_path: Path) ->
     splits = DataSplits(
         dataset_id="btc_15m_eval_v1",
         dev_start_ms=start,
-        dev_end_ms=start + 120 * step,
-        val_start_ms=start + 120 * step,
-        val_end_ms=start + 180 * step,
-        sealed_start_ms=start + 180 * step,
-        sealed_end_ms=start + 240 * step,
+        dev_end_ms=start + 180 * step,
+        val_start_ms=start + 180 * step,
+        val_end_ms=start + 330 * step,
+        sealed_start_ms=start + 330 * step,
+        sealed_end_ms=start + 480 * step,
     )
     for mid in ("M_EVAL_A", "M_EVAL_B"):
         runner.create_mission(
@@ -117,6 +124,46 @@ def test_sealed_evaluator_red_team_gate_and_release_promotion(tmp_path: Path) ->
         runner.execute_action(
             mid,
             AgentAction(
+                action_id="BT-DEV",
+                tool="run_backtest",
+                args={"version_id": f"{mid}-V01", "window": "dev"},
+                reason="Dev backtest required by R10",
+            ),
+        )
+        val_res = runner.execute_action(
+            mid,
+            AgentAction(
+                action_id="BT-VAL",
+                tool="run_backtest",
+                args={"version_id": f"{mid}-V01", "window": "val"},
+                reason="Val backtest required by R10",
+            ),
+        )
+        runner.execute_action(
+            mid,
+            AgentAction(
+                action_id="ST-1",
+                tool="stress_test",
+                args={
+                    "experiment_id": val_res.payload["experiment_id"],
+                    "scenarios": ["zero_cost", "ref_cost", "double_cost"],
+                },
+                reason="Stress scenarios required by R10",
+            ),
+        )
+        rt_res = runner.execute_action(
+            mid,
+            AgentAction(
+                action_id="RT-1",
+                tool="red_team_check",
+                args={"version_id": f"{mid}-V01"},
+                reason="Pre-nomination red team check required by R10",
+            ),
+        )
+        assert rt_res.payload["passed"] is True
+        fin_res = runner.execute_action(
+            mid,
+            AgentAction(
                 action_id="F1",
                 tool="finish",
                 args={
@@ -127,12 +174,12 @@ def test_sealed_evaluator_red_team_gate_and_release_promotion(tmp_path: Path) ->
                 reason="Nominate candidate",
             ),
         )
+        assert fin_res.status is ToolStatus.OK
 
     evaluator = SealedHoldoutEvaluator(store, ds_store)
     cert = evaluator.evaluate_nominated(
         mission_id="M_EVAL_A",
         manifest_path=manifest_path,
-        min_sealed_net_return_bps=-500,
     )
     assert cert.eligible_for_paper is True
     assert cert.verdict == "PAPER_ELIGIBLE"

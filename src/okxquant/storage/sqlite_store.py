@@ -1,9 +1,10 @@
-"""Persistent SQLite WAL storage implementing Section 03 storage and anti-p-hacking contracts."""
+"""Persistent SQLite WAL storage implementing v0.3 mission bindings, evidence, and budgets."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,120 +26,175 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _utc_now_ms() -> int:
+    return int(time.time() * 1000)
+
+
 class SQLiteHarnessStore:
-    """Crash-safe SQLite repository for mission state, strategy lineage, and idempotency."""
+    """Crash-safe SQLite repository for missions, bindings, evidence, budgets, and locks."""
 
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = str(db_path)
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self._db_path)
+        self._conn = sqlite3.connect(self._db_path, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+
+    @property
+    def db_path(self) -> str:
+        return self._db_path
 
     def close(self) -> None:
         self._conn.close()
 
     def _init_schema(self) -> None:
-        with self._conn:
-            if self._db_path != ":memory:":
-                self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA foreign_keys=ON;")
-            self._conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS missions (
-                    mission_id TEXT PRIMARY KEY,
-                    spec_json TEXT NOT NULL,
-                    protocol_hash TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    budget_usage_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
+        if self._db_path != ":memory:":
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA foreign_keys=ON;")
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS missions (
+                mission_id TEXT PRIMARY KEY,
+                spec_json TEXT NOT NULL,
+                protocol_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                budget_usage_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
 
-                CREATE TABLE IF NOT EXISTS strategy_versions (
-                    version_id TEXT PRIMARY KEY,
-                    mission_id TEXT NOT NULL,
-                    canonical_hash TEXT NOT NULL,
-                    parent_version_id TEXT,
-                    hypothesis TEXT NOT NULL,
-                    spec_json TEXT NOT NULL,
-                    complexity_json TEXT NOT NULL,
-                    warmup_bars INTEGER NOT NULL,
-                    created_at TEXT NOT NULL,
-                    UNIQUE (mission_id, canonical_hash),
-                    FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
-                );
+            CREATE TABLE IF NOT EXISTS mission_bindings (
+                mission_id TEXT PRIMARY KEY,
+                dataset_id TEXT NOT NULL,
+                dataset_root_dir TEXT NOT NULL,
+                manifest_path TEXT NOT NULL,
+                dataset_content_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
+            );
 
-                CREATE TABLE IF NOT EXISTS tool_calls (
-                    mission_id TEXT NOT NULL,
-                    action_id TEXT NOT NULL,
-                    seq INTEGER NOT NULL,
-                    tool_name TEXT NOT NULL,
-                    args_json TEXT NOT NULL,
-                    reason TEXT NOT NULL,
-                    cited_evidence_json TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    evidence_id TEXT,
-                    result_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    PRIMARY KEY (mission_id, action_id),
-                    FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
-                );
+            CREATE TABLE IF NOT EXISTS strategy_versions (
+                version_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL,
+                canonical_hash TEXT NOT NULL,
+                parent_version_id TEXT,
+                hypothesis TEXT NOT NULL,
+                spec_json TEXT NOT NULL,
+                complexity_json TEXT NOT NULL,
+                warmup_bars INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (mission_id, canonical_hash),
+                FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
+            );
 
-                CREATE TABLE IF NOT EXISTS decisions (
-                    decision_id TEXT PRIMARY KEY,
-                    mission_id TEXT NOT NULL,
-                    version_id TEXT,
-                    decision_type TEXT NOT NULL,
-                    rationale TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
-                );
+            CREATE TABLE IF NOT EXISTS tool_calls (
+                mission_id TEXT NOT NULL,
+                action_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                tool_name TEXT NOT NULL,
+                args_json TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                cited_evidence_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                evidence_id TEXT,
+                result_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (mission_id, action_id),
+                FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
+            );
 
-                CREATE TABLE IF NOT EXISTS experiments (
-                    experiment_id TEXT PRIMARY KEY,
-                    mission_id TEXT NOT NULL,
-                    version_id TEXT NOT NULL,
-                    dataset_id TEXT NOT NULL,
-                    window_label TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    metrics_json TEXT NOT NULL,
-                    ledger_state_hash TEXT NOT NULL,
-                    normalized_output_hash TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    FOREIGN KEY (mission_id) REFERENCES missions (mission_id),
-                    FOREIGN KEY (version_id) REFERENCES strategy_versions (version_id)
-                );
+            CREATE TABLE IF NOT EXISTS evidence_store (
+                evidence_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                version_id TEXT,
+                parent_evidence_id TEXT,
+                validity TEXT NOT NULL DEFAULT 'valid',
+                invalidation_reason TEXT,
+                summary_json TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
+            );
 
-                CREATE TABLE IF NOT EXISTS sealed_holdout_locks (
-                    lock_key TEXT PRIMARY KEY,
-                    dataset_id TEXT NOT NULL,
-                    sealed_start_ms INTEGER NOT NULL,
-                    sealed_end_ms INTEGER NOT NULL,
-                    protocol_hash TEXT NOT NULL,
-                    mission_id TEXT NOT NULL,
-                    version_id TEXT NOT NULL,
-                    locked_at TEXT NOT NULL
-                );
+            CREATE TABLE IF NOT EXISTS decisions (
+                decision_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL,
+                version_id TEXT,
+                decision_type TEXT NOT NULL,
+                rationale TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
+            );
 
-                CREATE TABLE IF NOT EXISTS llm_calls (
-                    call_id TEXT PRIMARY KEY,
-                    mission_id TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    provider TEXT NOT NULL,
-                    model_name TEXT NOT NULL,
-                    prompt_template_hash TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                """
-            )
+            CREATE TABLE IF NOT EXISTS experiments (
+                experiment_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL,
+                version_id TEXT NOT NULL,
+                dataset_id TEXT NOT NULL,
+                window_label TEXT NOT NULL,
+                status TEXT NOT NULL,
+                metrics_json TEXT NOT NULL,
+                ledger_state_hash TEXT NOT NULL,
+                normalized_output_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (mission_id) REFERENCES missions (mission_id),
+                FOREIGN KEY (version_id) REFERENCES strategy_versions (version_id)
+            );
 
-    def create_mission(self, spec: MissionSpec) -> None:
+            CREATE TABLE IF NOT EXISTS recorded_traces (
+                run_id TEXT PRIMARY KEY,
+                mission_id TEXT,
+                trace_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS budget_requests (
+                request_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                reserved_units INTEGER NOT NULL,
+                settled_units INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (mission_id) REFERENCES missions (mission_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS sealed_holdout_locks (
+                lock_key TEXT PRIMARY KEY,
+                dataset_id TEXT NOT NULL,
+                sealed_start_ms INTEGER NOT NULL,
+                sealed_end_ms INTEGER NOT NULL,
+                protocol_hash TEXT NOT NULL,
+                mission_id TEXT NOT NULL,
+                version_id TEXT NOT NULL,
+                locked_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS llm_calls (
+                call_id TEXT PRIMARY KEY,
+                mission_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                prompt_template_hash TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
+    def create_mission(self, spec: MissionSpec, *, now_ms: int | None = None) -> None:
         now = _utc_now()
-        usage = BudgetUsage()
-        with self._conn:
+        t_ms = now_ms if now_ms is not None else _utc_now_ms()
+        deadline = t_ms + spec.budget.max_runtime_seconds * 1000
+        usage = BudgetUsage(deadline_utc_ms=deadline)
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
             self._conn.execute(
                 """
                 INSERT INTO missions (
@@ -156,6 +212,10 @@ class SQLiteHarnessStore:
                     now,
                 ),
             )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def get_mission(self, mission_id: str) -> tuple[MissionSpec, MissionStatus, BudgetUsage]:
         row = self._conn.execute(
@@ -176,7 +236,8 @@ class SQLiteHarnessStore:
         status: MissionStatus,
         usage: BudgetUsage,
     ) -> None:
-        with self._conn:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
             self._conn.execute(
                 """
                 UPDATE missions
@@ -185,6 +246,302 @@ class SQLiteHarnessStore:
                 """,
                 (status.value, usage.model_dump_json(), _utc_now(), mission_id),
             )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    # --- Cross-process Dataset Bindings (R09) ---
+
+    def save_mission_binding(
+        self,
+        *,
+        mission_id: str,
+        dataset_id: str,
+        dataset_root_dir: str,
+        manifest_path: str,
+        dataset_content_hash: str,
+    ) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO mission_bindings (
+                    mission_id, dataset_id, dataset_root_dir,
+                    manifest_path, dataset_content_hash, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mission_id) DO UPDATE SET
+                    dataset_id = excluded.dataset_id,
+                    dataset_root_dir = excluded.dataset_root_dir,
+                    manifest_path = excluded.manifest_path,
+                    dataset_content_hash = excluded.dataset_content_hash
+                """,
+                (
+                    mission_id,
+                    dataset_id,
+                    dataset_root_dir,
+                    manifest_path,
+                    dataset_content_hash,
+                    _utc_now(),
+                ),
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def get_mission_binding(self, mission_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM mission_bindings WHERE mission_id = ?", (mission_id,)
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_mission_bindings(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM mission_bindings").fetchall()
+        return [dict(r) for r in rows]
+
+    # --- Atomic Pre-Request Budget Reservation (R08) ---
+
+    def reserve_model_call(
+        self,
+        *,
+        mission_id: str,
+        request_id: str,
+        role: str,
+        now_ms: int | None = None,
+    ) -> tuple[bool, str]:
+        """Atomically check deadline, call cap, and cost cap BEFORE issuing any model call."""
+        t_ms = now_ms if now_ms is not None else _utc_now_ms()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT spec_json, status, budget_usage_json FROM missions WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            if row is None:
+                self._conn.execute("ROLLBACK")
+                return False, f"Mission {mission_id!r} not found"
+
+            spec = MissionSpec.model_validate_json(row["spec_json"])
+            usage = BudgetUsage.model_validate_json(row["budget_usage_json"])
+
+            if usage.deadline_utc_ms is not None and t_ms > usage.deadline_utc_ms:
+                self._conn.execute(
+                    "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
+                    (MissionStatus.BUDGET_EXHAUSTED.value, _utc_now(), mission_id),
+                )
+                self._conn.execute("COMMIT")
+                return False, "MISSION_DEADLINE_EXCEEDED"
+
+            if usage.model_calls + usage.model_calls_reserved >= spec.budget.max_model_calls:
+                self._conn.execute(
+                    "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
+                    (MissionStatus.BUDGET_EXHAUSTED.value, _utc_now(), mission_id),
+                )
+                self._conn.execute("COMMIT")
+                return False, "MAX_MODEL_CALLS_REACHED"
+
+            if usage.estimated_cost_usd >= spec.budget.max_estimated_cost_usd:
+                self._conn.execute(
+                    "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
+                    (MissionStatus.BUDGET_EXHAUSTED.value, _utc_now(), mission_id),
+                )
+                self._conn.execute("COMMIT")
+                return False, "MAX_COST_REACHED"
+
+            usage.model_calls_reserved += 1
+            self._conn.execute(
+                """
+                UPDATE missions SET budget_usage_json = ?, updated_at = ?
+                WHERE mission_id = ?
+                """,
+                (usage.model_dump_json(), _utc_now(), mission_id),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO budget_requests (
+                    request_id, mission_id, role, reserved_units, settled_units,
+                    prompt_tokens, completion_tokens, estimated_cost_usd, status, created_at
+                ) VALUES (?, ?, ?, 1, 0, 0, 0, 0.0, 'reserved', ?)
+                """,
+                (request_id, mission_id, role, _utc_now()),
+            )
+            self._conn.execute("COMMIT")
+            return True, "OK"
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def settle_model_call(
+        self,
+        *,
+        mission_id: str,
+        request_id: str,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        estimated_cost_usd: float = 0.0,
+        status: str = "settled",
+    ) -> None:
+        """Convert one reserved model call into settled usage (or unknown on timeout)."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT budget_usage_json FROM missions WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            if row is None:
+                self._conn.execute("ROLLBACK")
+                return
+            usage = BudgetUsage.model_validate_json(row["budget_usage_json"])
+            usage.model_calls_reserved = max(0, usage.model_calls_reserved - 1)
+            usage.model_calls += 1
+            usage.prompt_tokens += max(0, prompt_tokens)
+            usage.completion_tokens += max(0, completion_tokens)
+            usage.estimated_cost_usd = round(
+                usage.estimated_cost_usd + max(0.0, estimated_cost_usd), 6
+            )
+            if status == "unknown":
+                usage.unknown_billing_calls += 1
+
+            self._conn.execute(
+                "UPDATE missions SET budget_usage_json = ?, updated_at = ? WHERE mission_id = ?",
+                (usage.model_dump_json(), _utc_now(), mission_id),
+            )
+            self._conn.execute(
+                """
+                UPDATE budget_requests
+                SET settled_units = 1, prompt_tokens = ?, completion_tokens = ?,
+                    estimated_cost_usd = ?, status = ?
+                WHERE request_id = ?
+                """,
+                (prompt_tokens, completion_tokens, estimated_cost_usd, status, request_id),
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def list_budget_requests(self, mission_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM budget_requests WHERE mission_id = ? ORDER BY rowid ASC",
+            (mission_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # --- Evidence Store & Lineage (R07, R10) ---
+
+    def save_evidence(
+        self,
+        *,
+        evidence_id: str,
+        mission_id: str,
+        tool_name: str,
+        version_id: str | None,
+        parent_evidence_id: str | None,
+        validity: str,
+        summary: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO evidence_store (
+                    evidence_id, mission_id, tool_name, version_id, parent_evidence_id,
+                    validity, invalidation_reason, summary_json, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                """,
+                (
+                    evidence_id,
+                    mission_id,
+                    tool_name,
+                    version_id,
+                    parent_evidence_id,
+                    validity,
+                    json.dumps(summary, sort_keys=True, ensure_ascii=False),
+                    json.dumps(payload, sort_keys=True, ensure_ascii=False),
+                    _utc_now(),
+                ),
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def get_evidence(self, mission_id: str, evidence_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM evidence_store WHERE mission_id = ? AND evidence_id = ?",
+            (mission_id, evidence_id),
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_evidence(
+        self,
+        mission_id: str,
+        *,
+        version_id: str | None = None,
+        tool_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM evidence_store WHERE mission_id = ?"
+        params: list[Any] = [mission_id]
+        if version_id is not None:
+            query += " AND version_id = ?"
+            params.append(version_id)
+        if tool_name is not None:
+            query += " AND tool_name = ?"
+            params.append(tool_name)
+        query += " ORDER BY rowid ASC"
+        rows = self._conn.execute(query, tuple(params)).fetchall()
+        return [dict(r) for r in rows]
+
+    def invalidate_version_evidence(self, mission_id: str, version_id: str, reason: str) -> int:
+        """Quarantine/invalidate evidence & experiments belonging to a tainted candidate."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            c1 = self._conn.execute(
+                """
+                UPDATE evidence_store
+                SET validity = 'quarantined', invalidation_reason = ?
+                WHERE mission_id = ? AND version_id = ? AND validity = 'valid'
+                """,
+                (reason, mission_id, version_id),
+            )
+            self._conn.execute(
+                """
+                UPDATE experiments
+                SET status = 'quarantined'
+                WHERE mission_id = ? AND version_id = ? AND status = 'ok'
+                """,
+                (mission_id, version_id),
+            )
+            self._conn.execute("COMMIT")
+            return c1.rowcount
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    # --- Recorded Traces Persistence (R06/R09) ---
+
+    def save_trace(self, *, run_id: str, trace_json: str, mission_id: str | None = None) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO recorded_traces (run_id, mission_id, trace_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (run_id, mission_id, trace_json, _utc_now()),
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def list_traces(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM recorded_traces").fetchall()
+        return [dict(r) for r in rows]
+
+    # --- Tool calls, Strategy Versions, Experiments, Decisions, Locks ---
 
     def get_cached_tool_result(self, mission_id: str, action_id: str) -> ToolResult | None:
         row = self._conn.execute(
@@ -207,7 +564,8 @@ class SQLiteHarnessStore:
             (mission_id,),
         ).fetchone()
         next_seq = int(row["max_seq"]) + 1
-        with self._conn:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
             self._conn.execute(
                 """
                 INSERT INTO tool_calls (
@@ -229,6 +587,10 @@ class SQLiteHarnessStore:
                     _utc_now(),
                 ),
             )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
         return next_seq
 
     def list_tool_calls(self, mission_id: str) -> list[dict[str, Any]]:
@@ -246,7 +608,13 @@ class SQLiteHarnessStore:
             """,
             (mission_id,),
         ).fetchall()
-        return {str(r["evidence_id"]) for r in rows}
+        ids = {str(r["evidence_id"]) for r in rows}
+        exp_rows = self._conn.execute(
+            "SELECT experiment_id FROM experiments WHERE mission_id = ?",
+            (mission_id,),
+        ).fetchall()
+        ids.update(str(r["experiment_id"]) for r in exp_rows)
+        return ids
 
     def find_strategy_by_hash(self, mission_id: str, canonical_hash: str) -> str | None:
         row = self._conn.execute(
@@ -270,7 +638,8 @@ class SQLiteHarnessStore:
         complexity_json: str,
         warmup_bars: int,
     ) -> None:
-        with self._conn:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
             self._conn.execute(
                 """
                 INSERT INTO strategy_versions (
@@ -290,6 +659,10 @@ class SQLiteHarnessStore:
                     _utc_now(),
                 ),
             )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def list_strategy_versions(self, mission_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
@@ -318,7 +691,8 @@ class SQLiteHarnessStore:
         ledger_state_hash: str,
         normalized_output_hash: str,
     ) -> None:
-        with self._conn:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
             self._conn.execute(
                 """
                 INSERT INTO experiments (
@@ -339,6 +713,10 @@ class SQLiteHarnessStore:
                     _utc_now(),
                 ),
             )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def get_experiment(self, experiment_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
@@ -378,7 +756,8 @@ class SQLiteHarnessStore:
         decision_type: str,
         rationale: str,
     ) -> None:
-        with self._conn:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
             self._conn.execute(
                 """
                 INSERT INTO decisions (
@@ -387,13 +766,14 @@ class SQLiteHarnessStore:
                 """,
                 (decision_id, mission_id, version_id, decision_type, rationale, _utc_now()),
             )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def get_latest_decision(self, mission_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
-            """
-            SELECT * FROM decisions WHERE mission_id = ?
-            ORDER BY rowid DESC LIMIT 1
-            """,
+            "SELECT * FROM decisions WHERE mission_id = ? ORDER BY rowid DESC LIMIT 1",
             (mission_id,),
         ).fetchone()
         return None if row is None else dict(row)
@@ -410,31 +790,36 @@ class SQLiteHarnessStore:
     ) -> str:
         """One-shot lock preventing repeated holdout peeking even under renamed mission IDs."""
         lock_key = f"{dataset_id}:{sealed_start_ms}:{sealed_end_ms}:{protocol_hash}"
+        self._conn.execute("BEGIN IMMEDIATE")
         try:
-            with self._conn:
-                self._conn.execute(
-                    """
-                    INSERT INTO sealed_holdout_locks (
-                        lock_key, dataset_id, sealed_start_ms, sealed_end_ms,
-                        protocol_hash, mission_id, version_id, locked_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        lock_key,
-                        dataset_id,
-                        sealed_start_ms,
-                        sealed_end_ms,
-                        protocol_hash,
-                        mission_id,
-                        version_id,
-                        _utc_now(),
-                    ),
-                )
+            self._conn.execute(
+                """
+                INSERT INTO sealed_holdout_locks (
+                    lock_key, dataset_id, sealed_start_ms, sealed_end_ms,
+                    protocol_hash, mission_id, version_id, locked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    lock_key,
+                    dataset_id,
+                    sealed_start_ms,
+                    sealed_end_ms,
+                    protocol_hash,
+                    mission_id,
+                    version_id,
+                    _utc_now(),
+                ),
+            )
+            self._conn.execute("COMMIT")
         except sqlite3.IntegrityError as exc:
+            self._conn.execute("ROLLBACK")
             raise SealedHoldoutAlreadyUsedError(
                 f"Sealed holdout lock {lock_key!r} has already been consumed; "
                 "cannot re-query sealed test interval"
             ) from exc
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
         return lock_key
 
     def is_sealed_holdout_consumed(self, mission_id: str) -> bool:
@@ -445,9 +830,7 @@ class SQLiteHarnessStore:
         return row is not None
 
     def list_missions(self) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            "SELECT * FROM missions ORDER BY created_at DESC"
-        ).fetchall()
+        rows = self._conn.execute("SELECT * FROM missions ORDER BY created_at DESC").fetchall()
         return [dict(r) for r in rows]
 
     def record_llm_call(
@@ -461,7 +844,8 @@ class SQLiteHarnessStore:
         prompt_template_hash: str,
         payload_json: str,
     ) -> None:
-        with self._conn:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO llm_calls (
@@ -480,6 +864,10 @@ class SQLiteHarnessStore:
                     _utc_now(),
                 ),
             )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def list_llm_calls(self, mission_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
