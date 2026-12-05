@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sqlite3
 from decimal import Decimal
 from enum import StrEnum
@@ -22,6 +23,12 @@ from okxquant.ledger import (
     fill_content_hash,
 )
 from okxquant.risk.engine import HaltRecord, HaltSource
+
+OMS_SCHEMA_VERSION = "2"
+
+
+class LegacyOmsSchemaError(RuntimeError):
+    """Raised when opening an unmigrated legacy v1 OMS SQLite database."""
 
 
 class TransportState(StrEnum):
@@ -119,6 +126,7 @@ class OrderManager:
         ledger: Ledger,
         *,
         account_id: str = "default",
+        auto_migrate: bool = False,
     ) -> None:
         self._db_path = str(db_path)
         if self._db_path != ":memory:":
@@ -128,8 +136,197 @@ class OrderManager:
         self._ledger = ledger
         self._account_id = account_id
         self._anomalies: list[str] = []
-        self._init_schema()
-        self._bootstrap_or_recover_ledger()
+        try:
+            self._check_or_migrate_legacy_schema(auto_migrate=auto_migrate)
+            self._init_schema()
+            self._bootstrap_or_recover_ledger()
+        except Exception:
+            self._conn.close()
+            raise
+
+    @classmethod
+    def migrate_legacy_db(
+        cls,
+        db_path: str | Path,
+        *,
+        backup_path: str | Path | None = None,
+        account_id: str = "default",
+    ) -> Path:
+        """Back up and migrate a v0.2.0 (v1) OMS SQLite DB to v2 without assuming zero freezes."""
+        src = Path(db_path)
+        if not src.exists():
+            raise FileNotFoundError(f"Legacy OMS database not found: {src}")
+        bak = Path(backup_path) if backup_path is not None else Path(f"{src}.v1.bak")
+        bak.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, bak)
+
+        conn = sqlite3.connect(str(src), isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            cls._apply_v1_to_v2_migration(conn, account_id=account_id)
+        finally:
+            conn.close()
+        return bak
+
+    @staticmethod
+    def _detect_legacy_v1_columns(conn: sqlite3.Connection) -> set[str] | None:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='oms_orders'"
+        ).fetchone()
+        if exists is None:
+            return None
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(oms_orders)").fetchall()}
+        return cols
+
+    @classmethod
+    def _apply_v1_to_v2_migration(cls, conn: sqlite3.Connection, *, account_id: str) -> None:
+        cols = cls._detect_legacy_v1_columns(conn)
+        if cols is None:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if "remaining_frozen" not in cols:
+                conn.execute(
+                    "ALTER TABLE oms_orders ADD COLUMN remaining_frozen TEXT NOT NULL DEFAULT '0'"
+                )
+            if "reserve_closed" not in cols:
+                conn.execute(
+                    "ALTER TABLE oms_orders ADD COLUMN reserve_closed INTEGER NOT NULL DEFAULT 0"
+                )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS oms_meta (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS halt_reasons (
+                    halt_id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    env TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    instance_id TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    cleared_at_ms INTEGER,
+                    cleared_by TEXT,
+                    clear_note TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending_reconcile_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ord_id TEXT,
+                    trade_id TEXT,
+                    payload_json TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    ts_ms INTEGER NOT NULL
+                )
+                """
+            )
+            rows = conn.execute(
+                """
+                SELECT cl_ord_id, ord_id, env, inst_id, venue_state,
+                       reserved_ccy, reserved_amount, cum_fill_qty, updated_ts_ms
+                FROM oms_orders
+                """
+            ).fetchall()
+            needs_reconcile = False
+            for r in rows:
+                vstate = str(r["venue_state"])
+                if vstate in {VenueOrderState.CANCELED.value, VenueOrderState.REJECTED.value}:
+                    conn.execute(
+                        """
+                        UPDATE oms_orders
+                        SET remaining_frozen = '0', reserve_closed = 1
+                        WHERE cl_ord_id = ?
+                        """,
+                        (r["cl_ord_id"],),
+                    )
+                else:
+                    # Conservative freeze retention: never assume 0 frozen on unverified v1 orders
+                    needs_reconcile = True
+                    conn.execute(
+                        """
+                        UPDATE oms_orders
+                        SET remaining_frozen = reserved_amount, reserve_closed = 0
+                        WHERE cl_ord_id = ?
+                        """,
+                        (r["cl_ord_id"],),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO pending_reconcile_queue (
+                            ord_id, trade_id, payload_json, reason, ts_ms
+                        ) VALUES (?, NULL, ?, ?, ?)
+                        """,
+                        (
+                            str(r["ord_id"] or r["cl_ord_id"]),
+                            json.dumps(
+                                {
+                                    "cl_ord_id": str(r["cl_ord_id"]),
+                                    "ord_id": r["ord_id"],
+                                    "env": str(r["env"]),
+                                    "inst_id": str(r["inst_id"]),
+                                    "venue_state": vstate,
+                                    "reserved_ccy": str(r["reserved_ccy"]),
+                                    "reserved_amount": str(r["reserved_amount"]),
+                                },
+                                sort_keys=True,
+                            ),
+                            "LEGACY_V1_ORDER_RECONCILE_REQUIRED",
+                            int(r["updated_ts_ms"]),
+                        ),
+                    )
+            if needs_reconcile:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO halt_reasons (
+                        halt_id, account_id, env, source, instance_id, reason,
+                        created_at_ms, cleared_at_ms, cleared_by, clear_note
+                    ) VALUES (?, ?, '*', ?, 'legacy_migration', ?, 1, NULL, NULL, NULL)
+                    """,
+                    (
+                        f"{HaltSource.OMS_CONFLICT.value}:legacy_migration",
+                        account_id,
+                        HaltSource.OMS_CONFLICT.value,
+                        "Legacy v1 OMS schema migrated; reconcile balances & fills before trading",
+                    ),
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO oms_meta (key, value_json) VALUES (?, ?)",
+                ("schema_version", json.dumps(OMS_SCHEMA_VERSION)),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def _check_or_migrate_legacy_schema(self, *, auto_migrate: bool) -> None:
+        cols = self._detect_legacy_v1_columns(self._conn)
+        if cols is None:
+            return
+        missing = {"remaining_frozen", "reserve_closed"} - cols
+        if not missing:
+            return
+        if not auto_migrate:
+            raise LegacyOmsSchemaError(
+                f"Legacy v1 OMS SQLite schema detected at {self._db_path!r} "
+                f"(missing columns: {sorted(missing)}). Refusing to assume zero freezes or "
+                "partial fills. Back up and migrate first via "
+                "OrderManager.migrate_legacy_db(db_path) or pass auto_migrate=True, "
+                "then reconcile against venue balances before enabling new orders."
+            )
+        if self._db_path != ":memory:":
+            bak = Path(f"{self._db_path}.v1.bak")
+            if not bak.exists():
+                shutil.copy2(self._db_path, bak)
+        self._apply_v1_to_v2_migration(self._conn, account_id=self._account_id)
 
     def close(self) -> None:
         self._conn.close()
@@ -241,9 +438,30 @@ class OrderManager:
             "SELECT ccy, available, frozen FROM ledger_balances"
         ).fetchall()
         if not existing:
+            # Check whether this DB was just migrated from legacy v1 with unclosed order reserves
+            migrated_orders = self._conn.execute(
+                """
+                SELECT cl_ord_id, reserved_ccy, reserved_amount, remaining_frozen, reserve_closed
+                FROM oms_orders
+                """
+            ).fetchall()
+            if migrated_orders:
+                for mr in migrated_orders:
+                    rem = Decimal(str(mr["remaining_frozen"]))
+                    if not bool(mr["reserve_closed"]) and rem > ZERO:
+                        self._ledger.reserve_for_order(
+                            ord_id=str(mr["cl_ord_id"]),
+                            ccy=str(mr["reserved_ccy"]),
+                            amount=rem,
+                            ts_ms=1,
+                        )
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 snap = self._ledger.snapshot_dict()
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO oms_meta (key, value_json) VALUES (?, ?)",
+                    ("schema_version", json.dumps(OMS_SCHEMA_VERSION)),
+                )
                 self._conn.execute(
                     "INSERT OR REPLACE INTO oms_meta (key, value_json) VALUES (?, ?)",
                     ("initial_balances", json.dumps(snap, sort_keys=True)),
@@ -544,11 +762,114 @@ class OrderManager:
         ).fetchone()
         return None if row is None else self._row_to_order(row)
 
-    def get_by_ord_id(self, ord_id: str) -> ManagedOrder | None:
-        row = self._conn.execute(
-            "SELECT * FROM oms_orders WHERE ord_id = ?", (ord_id,)
-        ).fetchone()
+    def get_by_ord_id(
+        self,
+        ord_id: str,
+        *,
+        env: str | None = None,
+        inst_id: str | None = None,
+    ) -> ManagedOrder | None:
+        if env is not None and inst_id is not None:
+            row = self._conn.execute(
+                "SELECT * FROM oms_orders WHERE ord_id = ? AND env = ? AND inst_id = ?",
+                (ord_id, env, inst_id),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT * FROM oms_orders WHERE ord_id = ?", (ord_id,)
+            ).fetchone()
         return None if row is None else self._row_to_order(row)
+
+    def resolve_order_for_fill(
+        self,
+        fill: FillEvent,
+        *,
+        cl_ord_id_hint: str | None = None,
+    ) -> tuple[ManagedOrder | None, str | None]:
+        """Resolve local cl_ord_id or venue ord_id scoped strictly by (env, inst_id)."""
+        if cl_ord_id_hint:
+            row = self._conn.execute(
+                "SELECT * FROM oms_orders WHERE cl_ord_id = ? AND env = ? AND inst_id = ?",
+                (cl_ord_id_hint, fill.env, fill.inst_id),
+            ).fetchone()
+            if row is not None:
+                return self._row_to_order(row), None
+
+        by_cl = self._conn.execute(
+            "SELECT * FROM oms_orders WHERE cl_ord_id = ? AND env = ? AND inst_id = ?",
+            (fill.ord_id, fill.env, fill.inst_id),
+        ).fetchone()
+        if by_cl is not None:
+            return self._row_to_order(by_cl), None
+
+        by_venue = self._conn.execute(
+            "SELECT * FROM oms_orders WHERE ord_id = ? AND env = ? AND inst_id = ?",
+            (fill.ord_id, fill.env, fill.inst_id),
+        ).fetchall()
+        if len(by_venue) == 1:
+            return self._row_to_order(by_venue[0]), None
+        if len(by_venue) > 1:
+            return None, "AMBIGUOUS_VENUE_ORD_ID"
+        return None, "UNKNOWN_ORDER_FOR_FILL"
+
+    def record_unattributed_fill(
+        self,
+        fill: FillEvent,
+        *,
+        reason: str,
+        ts_ms: int,
+    ) -> None:
+        """Persist unattributed/foreign fill to pending queue + OMS_CONFLICT halt (never Ledger)."""
+        self._record_raw_report(
+            kind="fill",
+            cl_ord_id=None,
+            ord_id=fill.ord_id,
+            payload=fill.model_dump(mode="json"),
+            status="unattributed_queued",
+            error_note=reason,
+            ts_ms=ts_ms,
+        )
+        self.enqueue_unmatched_report(
+            ord_id=fill.ord_id,
+            trade_id=fill.trade_id,
+            payload=fill.model_dump(mode="json"),
+            reason=reason,
+            ts_ms=ts_ms,
+        )
+        self.persist_halt(
+            HaltRecord(
+                halt_id=f"{HaltSource.OMS_CONFLICT.value}:unattributed:{fill.ord_id}:{fill.trade_id}",
+                account_id=self._account_id,
+                env=fill.env,
+                source=HaltSource.OMS_CONFLICT,
+                instance_id=f"unattributed:{fill.ord_id}:{fill.trade_id}",
+                reason=(
+                    f"Unattributed fill ({reason}): ord_id={fill.ord_id}, trade_id={fill.trade_id}"
+                ),
+                created_at_ms=ts_ms,
+            )
+        )
+
+    def list_unsettled_orders(self, *, inst_id: str | None = None) -> list[ManagedOrder]:
+        """Return venue-FILLED orders whose settled fill quantity is still below order qty."""
+        if inst_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM oms_orders
+                WHERE venue_state = 'FILLED' AND inst_id = ?
+                ORDER BY updated_ts_ms ASC
+                """,
+                (inst_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM oms_orders
+                WHERE venue_state = 'FILLED'
+                ORDER BY updated_ts_ms ASC
+                """
+            ).fetchall()
+        return [o for o in (self._row_to_order(r) for r in rows) if o.unsettled_qty > ZERO]
 
     def list_all_orders(self) -> list[ManagedOrder]:
         rows = self._conn.execute(

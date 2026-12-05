@@ -35,6 +35,22 @@
 
 ---
 
+## Milestone 3.1（`v0.3.1`，已完成 Issue #1 复审闭环）：模块联动加固与旧库迁移
+
+针对 [GitHub Issue #1](https://github.com/Yonger13/okx-quant-agent-harness/issues/1) 的全部 **4 项 P0 + 4 项 P1 + 3 项 P2** 问题逐项闭环并新增 13 项回归与正/负向验收测试（总计 **62/62 通过**）：
+
+- **P0-1 对账编号解析与未结明细守门**：对账按 `(env, inst_id)` 解析本地 `clOrdId` 与交易端 `ordId`，统一走 OMS 单事务成交与 WS/REST 跨编号去重；陌生成交入待核对队列并触发 `OMS_CONFLICT` 停机；存在未结明细（`unsettled_qty > 0`）或待核对队列非空时禁止恢复新单。
+- **P0-2 风控停机实时同步**：`RiskEngine` 统一从共享持久化 `HaltStore` 实时同步活跃停机状态，OMS 冲突停机在重启前即刻阻断下一笔合法新单，跨进程一致且保留多来源隔离。
+- **P0-3 按任务绑定数据与终评前置校验**：`HarnessRunner` 改为按 `mission_id` 隔离数据绑定，Parquet 发布按 `dataset_id` 分目录防互相覆盖；`SealedHoldoutEvaluator` 在占用一次性封存锁**之前**核对数据 ID、内容摘要与文件 SHA-256，校验失败绝不浪费封存机会。
+- **P0-4 全链路证据隔离与提名撤销**：隔离版本时在同一事务中撤销活跃提名；`submit_strategy`/`finish` 递归核验全部引用及上游证据有效状态（只读 `get_evidence` 仍可排查）；终评前与发布前复核撤销/隔离状态，独立分支可继续推进。
+- **P1-1 旧版 OMS 数据库检测与备份迁移**：启动前检测 v1 Schema 并抛 `LegacyOmsSchemaError`；提供 `OrderManager.migrate_legacy_db` 自动备份并保守保留冻结金额、入待核对队列与启用迁移停机。
+- **P1-2 双轨迹意图对齐与下单参数比对**：`submit` 投影方向/数量/限价/有效期等实际下单参数到 OMS 快照；`compare_runs` 按业务意图对称对齐，支持独立意图换序、同意图分笔成交，非唯一 1-to-N 下单返回 `INSUFFICIENT_EVIDENCE`。
+- **P1-3 研究恢复游标与动作冲突校验**：`HarnessRunner` 校验同 `action_id` 的工具与参数摘要（异内容报 `ACTION_ID_CONFLICT`），上下文暴露持久化步号与检查状态使恢复推进无重复。
+- **P1-4 统一截止时间门禁**：`execute_action` 统一拦截过期任务的写研究动作（覆盖 MCP 路径），同时保留只读查询。
+- **P2-1/2/3 基准公正性与缓存索引有界化**：统一固定 SMA 组的 `min_trades` 准入门禁并标为直接回测参照；去除故障归因告警中的 `task_class` 标签泄露并从持久化日志分列提出/拦截/接受语义修订；为 `CheckpointCache` 全部索引结构施加硬上限并扩展完整 `RegressionPack` 语义等价校验。
+
+---
+
 ## 显式待测与后续准入清单（严禁与离线结果混谈）
 
 以下项目依赖真实外部凭据、真实连续时间观察或用户授权，当前显式标为 **待测**：

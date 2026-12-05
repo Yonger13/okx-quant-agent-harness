@@ -130,6 +130,13 @@ class ReleaseRegistry:
 
         resolved_spec = spec
         if store is not None:
+            revoked_reason = store.is_version_quarantined_or_revoked(
+                certificate.mission_id, certificate.version_id
+            )
+            if revoked_reason is not None:
+                raise ReleaseIntegrityError(
+                    f"Cannot freeze {certificate.version_id!r}: {revoked_reason}"
+                )
             row = store.get_strategy_version(certificate.version_id)
             if row is None or row["mission_id"] != certificate.mission_id:
                 raise ReleaseIntegrityError(

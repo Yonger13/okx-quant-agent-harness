@@ -171,9 +171,15 @@ class RandomDslAgent:
         context: dict[str, Any],
         tools: list[dict[str, Any]],
     ) -> AgentAction | None:
-        self._step += 1
+        self._step = max(self._step, int(context.get("completed_steps", 0))) + 1
         versions: list[dict[str, Any]] = list(context.get("versions") or [])
         exps: list[dict[str, Any]] = list(context.get("experiments") or [])
+        vchecks: dict[str, dict[str, Any]] = dict(context.get("version_checks") or {})
+        for vid, info in vchecks.items():
+            if info.get("stressed"):
+                self._stressed_vids.add(vid)
+            if info.get("red_team_passed") is not None:
+                self._red_team_checked[vid] = bool(info["red_team_passed"])
         self._red_team_checked.update(_extract_red_team_results(context))
 
         # 1. Run dev then val backtest for each submitted version
@@ -293,9 +299,15 @@ class OneShotProposalAgent:
         context: dict[str, Any],
         tools: list[dict[str, Any]],
     ) -> AgentAction | None:
-        self._step += 1
+        self._step = max(self._step, int(context.get("completed_steps", 0))) + 1
         versions: list[dict[str, Any]] = list(context.get("versions") or [])
         exps: list[dict[str, Any]] = list(context.get("experiments") or [])
+        vchecks: dict[str, dict[str, Any]] = dict(context.get("version_checks") or {})
+        for vid, info in vchecks.items():
+            if info.get("stressed"):
+                self._stressed = True
+            if info.get("red_team_passed") is not None:
+                self._red_team_checked[vid] = bool(info["red_team_passed"])
         self._red_team_checked.update(_extract_red_team_results(context))
 
         if not versions:
@@ -415,11 +427,22 @@ class IterativeResearchAgent:
         context: dict[str, Any],
         tools: list[dict[str, Any]],
     ) -> AgentAction | None:
-        self._step += 1
+        # P1-3: Hydrate persisted cursor & completed state from Harness context on resume
+        self._step = max(self._step, int(context.get("completed_steps", 0))) + 1
         dataset_id = str(context.get("dataset_id", ""))
         versions: list[dict[str, Any]] = list(context.get("versions") or [])
         exps: list[dict[str, Any]] = list(context.get("experiments") or [])
         recent_obs: list[dict[str, Any]] = list(context.get("recent_observations") or [])
+        completed_tools: list[str] = list(context.get("completed_tools") or [])
+        if "inspect_data" in completed_tools:
+            self._inspected = True
+        self._catalog_cursor = max(self._catalog_cursor, len(versions))
+        vchecks: dict[str, dict[str, Any]] = dict(context.get("version_checks") or {})
+        for vid, info in vchecks.items():
+            if info.get("stressed"):
+                self._stressed_vids.add(vid)
+            if info.get("red_team_passed") is not None:
+                self._red_team_checked[vid] = bool(info["red_team_passed"])
         anomaly = context.get("suspected_engine_anomaly")
         self._red_team_checked.update(_extract_red_team_results(context))
 

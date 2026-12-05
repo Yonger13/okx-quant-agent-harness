@@ -89,7 +89,7 @@ class ParquetDatasetStore:
             by_day[_utc_day_str(candle.open_ts_ms)].append(candle)
 
         file_entries: list[DatasetFileEntry] = []
-        part_dir = self._root / env / instrument.inst_id / bar.value
+        part_dir = self._root / env / instrument.inst_id / bar.value / dataset_id
         part_dir.mkdir(parents=True, exist_ok=True)
 
         for day in sorted(by_day):
@@ -151,6 +151,21 @@ class ParquetDatasetStore:
         return DatasetManifest.model_validate_json(
             Path(manifest_path).read_text(encoding="utf-8")
         )
+
+    def verify_manifest_files(self, manifest_path: str | Path) -> DatasetManifest:
+        """Verify manifest metadata AND every Parquet partition SHA-256 without loading rows."""
+        manifest = self.load_manifest(manifest_path)
+        for entry in manifest.files:
+            full_path = self._root / entry.rel_path
+            if not full_path.exists():
+                raise DatasetTamperError(f"Missing Parquet partition: {entry.rel_path}")
+            actual_hash = _file_sha256(full_path)
+            if actual_hash != entry.sha256:
+                raise DatasetTamperError(
+                    f"SHA-256 mismatch for {entry.rel_path}: "
+                    f"expected {entry.sha256}, got {actual_hash}"
+                )
+        return manifest
 
     def load_dataset(
         self,

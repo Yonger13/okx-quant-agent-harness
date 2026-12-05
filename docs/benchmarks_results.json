@@ -79,34 +79,34 @@
         "mean_event_count": 17.2,
         "policies": {
           "disabled": {
-            "p50_ms": 10.005,
-            "p95_ms": 10.144,
-            "mean_ms": 10.023,
-            "peak_memory_kb": 17.44,
+            "p50_ms": 11.163,
+            "p95_ms": 11.412,
+            "mean_ms": 11.132,
+            "peak_memory_kb": 17.58,
             "total_replayed_events": 411,
             "cache_hits": 0
           },
           "every_step_stride1": {
-            "p50_ms": 10.443,
-            "p95_ms": 10.569,
-            "mean_ms": 10.375,
-            "peak_memory_kb": 359.22,
+            "p50_ms": 11.54,
+            "p95_ms": 13.232,
+            "mean_ms": 11.833,
+            "peak_memory_kb": 371.38,
             "total_replayed_events": 226,
             "cache_hits": 54
           },
           "sparse_stride4": {
-            "p50_ms": 10.349,
-            "p95_ms": 10.737,
-            "mean_ms": 10.462,
-            "peak_memory_kb": 183.74,
+            "p50_ms": 11.497,
+            "p95_ms": 12.122,
+            "mean_ms": 11.512,
+            "peak_memory_kb": 188.27,
             "total_replayed_events": 294,
             "cache_hits": 26
           },
           "adaptive_stride4_min64": {
-            "p50_ms": 10.063,
-            "p95_ms": 10.12,
-            "mean_ms": 10.04,
-            "peak_memory_kb": 17.7,
+            "p50_ms": 10.815,
+            "p95_ms": 12.231,
+            "mean_ms": 11.015,
+            "peak_memory_kb": 17.89,
             "total_replayed_events": 411,
             "cache_hits": 0
           }
@@ -117,45 +117,60 @@
         "mean_event_count": 136.0,
         "policies": {
           "disabled": {
-            "p50_ms": 35.271,
-            "p95_ms": 36.215,
-            "mean_ms": 35.409,
-            "peak_memory_kb": 26.63,
+            "p50_ms": 38.59,
+            "p95_ms": 39.483,
+            "mean_ms": 38.726,
+            "peak_memory_kb": 26.77,
             "total_replayed_events": 2490,
             "cache_hits": 0
           },
           "every_step_stride1": {
-            "p50_ms": 37.161,
-            "p95_ms": 52.032,
-            "mean_ms": 42.337,
-            "peak_memory_kb": 2169.46,
+            "p50_ms": 43.088,
+            "p95_ms": 66.188,
+            "mean_ms": 51.833,
+            "peak_memory_kb": 2285.84,
             "total_replayed_events": 1237,
             "cache_hits": 77
           },
           "sparse_stride4": {
-            "p50_ms": 29.88,
-            "p95_ms": 48.316,
-            "mean_ms": 33.742,
-            "peak_memory_kb": 766.98,
+            "p50_ms": 35.101,
+            "p95_ms": 60.784,
+            "mean_ms": 39.324,
+            "peak_memory_kb": 749.3,
             "total_replayed_events": 1323,
             "cache_hits": 56
           },
           "adaptive_stride4_min64": {
-            "p50_ms": 29.847,
-            "p95_ms": 31.202,
-            "mean_ms": 30.114,
-            "peak_memory_kb": 725.72,
+            "p50_ms": 34.378,
+            "p95_ms": 57.2,
+            "mean_ms": 38.706,
+            "peak_memory_kb": 749.3,
             "total_replayed_events": 1323,
             "cache_hits": 56
           }
         }
       }
     },
+    "long_reuse_bounded_index_check": {
+      "unique_traces_replayed": 250,
+      "max_entries": 4,
+      "max_index_entries": 16,
+      "store_entries": 4,
+      "trie_edges": 10,
+      "event_index_entries": 10,
+      "root_entries": 1,
+      "hits": 0,
+      "misses": 250,
+      "index_resets": 15,
+      "all_structures_bounded": true
+    },
     "outputs_bit_for_bit_identical": true,
-    "default_policy_recommendation": "adaptive_stride4_min64 (bypass cache on tiny traces < 64 events where full replay has lowest overhead; enable sparse stride=4 structural cloning on longer traces)"
+    "equivalence_scope": "Verified retained_event_ids, minimality_status, first divergence, left/right end states, and full exported RegressionPack payload/SHA-256.",
+    "default_policy_recommendation": "adaptive_stride4_min64 (bypass cache on tiny traces < 64 events where full replay has lowest overhead; enable sparse stride=4 bounded Prefix-Trie on longer traces)"
   },
   "fault_attribution_ablation": {
     "execution_mode": "deterministic_rule_scripted",
+    "protocol_variant": "given_neutral_alert_no_label_leakage",
     "real_llm_groups_status": "pending_api_key_not_run_offline",
     "total_paired_tasks": 20,
     "groups": {
@@ -166,6 +181,9 @@
         "semantic_mis_mutation_tasks": 0,
         "semantic_mis_mutation_rate": 0.0,
         "semantic_mis_mutation_count": 0,
+        "proposed_semantic_mutations": 0,
+        "rejected_semantic_mutations": 0,
+        "accepted_semantic_mutations": 0,
         "normal_tasks": 8,
         "normal_false_halts": 0,
         "normal_false_halt_rate": 0.0,
@@ -192,6 +210,9 @@
         "semantic_mis_mutation_tasks": 4,
         "semantic_mis_mutation_rate": 1.0,
         "semantic_mis_mutation_count": 4,
+        "proposed_semantic_mutations": 4,
+        "rejected_semantic_mutations": 0,
+        "accepted_semantic_mutations": 4,
         "normal_tasks": 8,
         "normal_false_halts": 0,
         "normal_false_halt_rate": 0.0,
@@ -210,6 +231,10 @@
           "submit_strategy": 40
         }
       }
+    },
+    "unprompted_discovery_status": {
+      "mode": "pending_real_llm_evaluation",
+      "note": "The 20-task ablation above evaluates attribution given a neutral discrepancy alert (zero label text leaked). Autonomous unprompted fault discovery requires real LLM reasoning evaluation with API keys."
     }
   },
   "strategy_search_ablation": {
@@ -219,11 +244,13 @@
     "seeds_per_mission": 3,
     "groups": {
       "fixed_sma_baseline": {
+        "evaluation_mode": "direct_backtest_reference",
         "runs": 10,
-        "nominated_runs": 10,
-        "un_nominated_runs": 0,
-        "nomination_rate": 1.0,
-        "sealed_pass_rate": 1.0,
+        "nominated_runs": null,
+        "un_nominated_runs": null,
+        "nomination_rate": null,
+        "sealed_pass_rate": 0.0,
+        "mean_sealed_fills": 0.0,
         "mean_valid_candidate_rate": 1.0,
         "mean_unique_candidates": 1.0,
         "conditional_mean_sealed_net_return_bps": 0.0,
@@ -231,11 +258,13 @@
         "unconditional_mean_sealed_net_return_bps_cash_zero": 0.0
       },
       "random_dsl_search": {
+        "evaluation_mode": "governed_research_nomination",
         "runs": 30,
         "nominated_runs": 30,
         "un_nominated_runs": 0,
         "nomination_rate": 1.0,
         "sealed_pass_rate": 1.0,
+        "mean_sealed_fills": 2.0,
         "mean_valid_candidate_rate": 1.0,
         "mean_unique_candidates": 4.0,
         "conditional_mean_sealed_net_return_bps": 1436.13,
@@ -243,11 +272,13 @@
         "unconditional_mean_sealed_net_return_bps_cash_zero": 1436.13
       },
       "one_shot_proposal": {
+        "evaluation_mode": "governed_research_nomination",
         "runs": 30,
         "nominated_runs": 30,
         "un_nominated_runs": 0,
         "nomination_rate": 1.0,
         "sealed_pass_rate": 1.0,
+        "mean_sealed_fills": 2.0,
         "mean_valid_candidate_rate": 1.0,
         "mean_unique_candidates": 1.0,
         "conditional_mean_sealed_net_return_bps": 1181.3,
@@ -255,11 +286,13 @@
         "unconditional_mean_sealed_net_return_bps_cash_zero": 1181.3
       },
       "iterative_agent": {
+        "evaluation_mode": "governed_research_nomination",
         "runs": 30,
         "nominated_runs": 30,
         "un_nominated_runs": 0,
         "nomination_rate": 1.0,
         "sealed_pass_rate": 1.0,
+        "mean_sealed_fills": 2.0,
         "mean_valid_candidate_rate": 1.0,
         "mean_unique_candidates": 4.0,
         "conditional_mean_sealed_net_return_bps": 1277.33,

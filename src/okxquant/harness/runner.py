@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -60,6 +61,7 @@ from okxquant.spec.dsl import StrategySpec
 from okxquant.storage.sqlite_store import SQLiteHarnessStore
 
 INJECTED_REFERENCE_SENTINEL = "__injected_reference__"
+_READONLY_INSPECTION_TOOLS = frozenset({"get_evidence", "recall_experiments", "compare"})
 
 
 class AgentAdapter(Protocol):
@@ -187,6 +189,7 @@ class HarnessRunner:
         self._store = store
         self._registry = registry or build_default_registry()
         self._dataset_store = dataset_store
+        self._mission_bindings_cache: dict[str, tuple[ParquetDatasetStore, Path, str]] = {}
         self._dataset_stores_by_dataset: dict[str, ParquetDatasetStore] = {}
         self._dataset_manifests: dict[str, Path] = dict(dataset_manifests or {})
         self._traces: dict[str, ExecutionTrace] = dict(traces or {})
@@ -212,17 +215,15 @@ class HarnessRunner:
         return store, runner
 
     def _hydrate_from_store(self) -> None:
-        """Reload persisted mission dataset bindings and execution traces from SQLite (R09)."""
+        """Reload per-mission dataset bindings and execution traces from SQLite (R09 / P0-3)."""
         for binding in self._store.list_mission_bindings():
-            ds_id = str(binding["dataset_id"])
+            mid = str(binding["mission_id"])
             root = Path(str(binding["dataset_root_dir"]))
             mpath = Path(str(binding["manifest_path"]))
+            expected_hash = str(binding["dataset_content_hash"])
             if root.exists() and mpath.exists():
                 store_obj = ParquetDatasetStore(root)
-                self._dataset_stores_by_dataset[ds_id] = store_obj
-                if self._dataset_store is None:
-                    self._dataset_store = store_obj
-                self._dataset_manifests[ds_id] = mpath
+                self._mission_bindings_cache[mid] = (store_obj, mpath, expected_hash)
 
         for row in self._store.list_traces():
             rid = str(row["run_id"])
@@ -245,12 +246,18 @@ class HarnessRunner:
         dstore = self._dataset_stores_by_dataset.get(ds_id) or self._dataset_store
         if mpath is not None and dstore is not None and mpath.exists():
             manifest = dstore.load_manifest(mpath)
+            content_hash = manifest.content_hash()
+            self._mission_bindings_cache[spec.mission_id] = (
+                dstore,
+                mpath.resolve(),
+                content_hash,
+            )
             self._store.save_mission_binding(
                 mission_id=spec.mission_id,
                 dataset_id=ds_id,
                 dataset_root_dir=str(dstore.root_dir.resolve()),
                 manifest_path=str(mpath.resolve()),
-                dataset_content_hash=manifest.content_hash(),
+                dataset_content_hash=content_hash,
             )
 
     def bind_mission_dataset(
@@ -260,15 +267,21 @@ class HarnessRunner:
         data_dir: str | Path,
         manifest_path: str | Path,
     ) -> str:
-        """Persist dataset root, manifest path, and SHA-256 hash into SQLite for R09."""
+        """Persist per-mission dataset root, manifest path, and SHA-256 hash into SQLite."""
         ds_store = ParquetDatasetStore(data_dir)
         mpath = Path(manifest_path).resolve()
-        manifest = ds_store.load_manifest(mpath)
+        manifest = ds_store.verify_manifest_files(mpath)
+        try:
+            spec, _, _ = self._store.get_mission(mission_id)
+        except KeyError:
+            spec = None
+        if spec is not None and manifest.dataset_id != spec.splits.dataset_id:
+            raise ValueError(
+                f"Manifest dataset_id {manifest.dataset_id!r} does not match mission "
+                f"splits.dataset_id {spec.splits.dataset_id!r}"
+            )
         content_hash = manifest.content_hash()
-        self._dataset_stores_by_dataset[manifest.dataset_id] = ds_store
-        if self._dataset_store is None:
-            self._dataset_store = ds_store
-        self._dataset_manifests[manifest.dataset_id] = mpath
+        self._mission_bindings_cache[mission_id] = (ds_store, mpath, content_hash)
         self._store.save_mission_binding(
             mission_id=mission_id,
             dataset_id=manifest.dataset_id,
@@ -324,21 +337,45 @@ class HarnessRunner:
 
     def _resolve_dataset(
         self, spec: MissionSpec
-    ) -> tuple[ParquetDatasetStore | None, Path | None]:
-        ds_id = spec.splits.dataset_id
-        dstore = self._dataset_stores_by_dataset.get(ds_id) or self._dataset_store
-        mpath = self._dataset_manifests.get(ds_id)
-        if dstore is None or mpath is None:
+    ) -> tuple[ParquetDatasetStore | None, Path | None, str | None]:
+        """Resolve dataset strictly per-mission and verify manifest hash against frozen binding."""
+        from okxquant.evaluation.evaluator import validate_mission_dataset_manifest
+
+        cached = self._mission_bindings_cache.get(spec.mission_id)
+        if cached is not None:
+            dstore, mpath, _ = cached
+        else:
             binding = self._store.get_mission_binding(spec.mission_id)
             if binding is not None:
                 root = Path(str(binding["dataset_root_dir"]))
                 bp = Path(str(binding["manifest_path"]))
-                if root.exists() and bp.exists():
-                    dstore = ParquetDatasetStore(root)
-                    mpath = bp
-                    self._dataset_stores_by_dataset[ds_id] = dstore
-                    self._dataset_manifests[ds_id] = mpath
-        return dstore, mpath
+                if not root.exists() or not bp.exists():
+                    return None, None, f"Bound dataset path missing on disk: {bp}"
+                dstore = ParquetDatasetStore(root)
+                mpath = bp
+                self._mission_bindings_cache[spec.mission_id] = (
+                    dstore,
+                    mpath,
+                    str(binding["dataset_content_hash"]),
+                )
+            else:
+                ds_id = spec.splits.dataset_id
+                dstore_opt = self._dataset_stores_by_dataset.get(ds_id) or self._dataset_store
+                mpath_opt = self._dataset_manifests.get(ds_id)
+                if dstore_opt is None or mpath_opt is None:
+                    return None, None, None
+                dstore, mpath = dstore_opt, mpath_opt
+
+        try:
+            validate_mission_dataset_manifest(
+                store=self._store,
+                spec=spec,
+                dataset_store=dstore,
+                manifest_path=mpath,
+            )
+        except ValueError as exc:
+            return None, None, str(exc)
+        return dstore, mpath, None
 
     def execute_action(
         self,
@@ -346,39 +383,84 @@ class HarnessRunner:
         action: AgentAction,
         *,
         count_model_call: bool = True,
+        now_ms: int | None = None,
     ) -> ToolResult:
         """Execute one AgentAction idempotently under full server-side constraints."""
-        cached = self._store.get_cached_tool_result(mission_id, action.action_id)
-        if cached is not None:
-            return cached
+        cached_call = self._store.get_cached_tool_call(mission_id, action.action_id)
+        if cached_call is not None:
+            incoming_args = json.dumps(action.args, sort_keys=True, ensure_ascii=False)
+            if (
+                cached_call["tool_name"] == action.tool
+                and cached_call["args_json"] == incoming_args
+            ):
+                cached_res: ToolResult = cached_call["result"]
+                return cached_res
+            return ToolResult(
+                status=ToolStatus.REJECTED,
+                errors=(
+                    {
+                        "path": "action_id",
+                        "code": "ACTION_ID_CONFLICT",
+                        "message": (
+                            f"Action ID {action.action_id!r} already recorded for "
+                            f"{cached_call['tool_name']!r} with different arguments"
+                        ),
+                    },
+                ),
+            )
 
         spec, status, usage = self._store.get_mission(mission_id)
-        if status is MissionStatus.PAUSED:
-            return ToolResult(
-                status=ToolStatus.REJECTED,
-                errors=(
-                    {
-                        "path": "mission",
-                        "code": "MISSION_PAUSED",
-                        "message": "Mission is paused; resume before executing new actions",
-                    },
-                ),
-            )
-        if status in TERMINAL_MISSION_STATUSES:
-            return ToolResult(
-                status=ToolStatus.REJECTED,
-                errors=(
-                    {
-                        "path": "mission",
-                        "code": "MISSION_TERMINAL",
-                        "message": f"Mission already ended with status {status.value}",
-                    },
-                ),
-            )
+        is_readonly = action.tool in _READONLY_INSPECTION_TOOLS
 
-        new_status = MissionStatus.RUNNING
+        if not is_readonly:
+            if status is MissionStatus.PAUSED:
+                return ToolResult(
+                    status=ToolStatus.REJECTED,
+                    errors=(
+                        {
+                            "path": "mission",
+                            "code": "MISSION_PAUSED",
+                            "message": "Mission is paused; resume before executing new actions",
+                        },
+                    ),
+                )
+            if status in TERMINAL_MISSION_STATUSES:
+                return ToolResult(
+                    status=ToolStatus.REJECTED,
+                    errors=(
+                        {
+                            "path": "mission",
+                            "code": "MISSION_TERMINAL",
+                            "message": f"Mission already ended with status {status.value}",
+                        },
+                    ),
+                )
 
-        if count_model_call and (
+            # P1-4: Enforce deadline uniformly across BOTH in-process and external MCP calls!
+            t_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+            if usage.deadline_utc_ms is not None and t_ms > usage.deadline_utc_ms:
+                result = ToolResult(
+                    status=ToolStatus.BUDGET_EXHAUSTED,
+                    errors=(
+                        {
+                            "path": "budget.max_runtime_seconds",
+                            "code": "MISSION_DEADLINE_EXCEEDED",
+                            "message": (
+                                f"Mission deadline {usage.deadline_utc_ms} expired; "
+                                "refusing new research actions (read-only queries remain allowed)"
+                            ),
+                        },
+                    ),
+                )
+                self._store.update_mission_state(
+                    mission_id, status=MissionStatus.BUDGET_EXHAUSTED, usage=usage
+                )
+                self._store.record_tool_call(mission_id=mission_id, action=action, result=result)
+                return result
+
+        new_status = status if is_readonly else MissionStatus.RUNNING
+
+        if not is_readonly and count_model_call and (
             usage.model_calls + usage.model_calls_reserved >= spec.budget.max_model_calls
         ):
             result = ToolResult(
@@ -400,7 +482,7 @@ class HarnessRunner:
             self._store.record_tool_call(mission_id=mission_id, action=action, result=result)
             return result
 
-        if usage.tool_calls >= spec.budget.max_tool_calls:
+        if not is_readonly and usage.tool_calls >= spec.budget.max_tool_calls:
             result = ToolResult(
                 status=ToolStatus.BUDGET_EXHAUSTED,
                 errors=(
@@ -417,12 +499,14 @@ class HarnessRunner:
             self._store.record_tool_call(mission_id=mission_id, action=action, result=result)
             return result
 
-        if count_model_call:
-            usage.model_calls += 1
-        usage.tool_calls += 1
+        if not is_readonly:
+            if count_model_call:
+                usage.model_calls += 1
+            usage.tool_calls += 1
 
-        known_ids = self._store.known_evidence_ids(mission_id)
-        missing_citations = [cid for cid in action.cited_evidence_ids if cid not in known_ids]
+        quarantined_cites, missing_citations = self._store.check_evidence_chain_valid(
+            mission_id, action.cited_evidence_ids
+        )
 
         validated_args, val_errors = self._registry.validate_call(
             tool_name=action.tool,
@@ -453,6 +537,27 @@ class HarnessRunner:
                         "path": "cited_evidence_ids",
                         "code": "UNKNOWN_EVIDENCE_CITATION",
                         "message": f"Unknown evidence IDs cited: {missing_citations}",
+                    },
+                ),
+            )
+            self._store.update_mission_state(mission_id, status=new_status, usage=usage)
+            self._store.record_tool_call(mission_id=mission_id, action=action, result=result)
+            return result
+
+        # P0-4: Quarantined evidence MAY be inspected read-only, NEVER used for revisions/decisions
+        if quarantined_cites and not is_readonly and action.tool != "diagnose_diff":
+            usage.tool_failures += 1
+            result = ToolResult(
+                status=ToolStatus.REJECTED,
+                payload={"quarantined_citations": quarantined_cites},
+                errors=(
+                    {
+                        "path": "cited_evidence_ids",
+                        "code": "QUARANTINED_EVIDENCE_CITED",
+                        "message": (
+                            f"Quarantined/invalidated evidence cannot support {action.tool!r}: "
+                            f"{quarantined_cites}"
+                        ),
                     },
                 ),
             )
@@ -569,11 +674,29 @@ class HarnessRunner:
                 )
             recent_obs.append(obs_item)
 
+        # Build persistent per-version stress & red-team summary for seamless resume (P1-3)
+        ev_rows = self._store.list_evidence(mission_id)
+        version_checks: dict[str, dict[str, Any]] = {}
+        for er in ev_rows:
+            if er["validity"] != "valid" or not er["version_id"]:
+                continue
+            vid = str(er["version_id"])
+            vc = version_checks.setdefault(vid, {"stressed": False, "red_team_passed": None})
+            if er["tool_name"] == "stress_test":
+                vc["stressed"] = True
+            elif er["tool_name"] == "red_team_check":
+                payload_rt = json.loads(er["payload_json"])
+                vc["red_team_passed"] = bool(payload_rt.get("passed"))
+
         context: dict[str, Any] = {
             "mission_id": spec.mission_id,
             "dataset_id": spec.splits.dataset_id,
             "objective": spec.objective,
             "status": status.value,
+            "completed_steps": len(calls_raw),
+            "next_action_seq": len(calls_raw) + 1,
+            "completed_tools": [c["tool_name"] for c in calls_raw if c["status"] == "ok"],
+            "version_checks": version_checks,
             "budget_remaining": {
                 "unique_candidates": spec.budget.max_unique_candidates - usage.unique_candidates,
                 "model_calls": (
@@ -806,7 +929,18 @@ class HarnessRunner:
             },
             "sealed_holdout_redacted": True,
         }
-        dstore, manifest_path = self._resolve_dataset(spec)
+        dstore, manifest_path, ds_err = self._resolve_dataset(spec)
+        if ds_err is not None:
+            return ToolResult(
+                status=ToolStatus.ERROR,
+                errors=(
+                    {
+                        "path": "dataset",
+                        "code": "DATASET_INTEGRITY_MISMATCH",
+                        "message": ds_err,
+                    },
+                ),
+            )
         if dstore is not None and manifest_path is not None:
             clip_start = max(
                 spec.splits.dev_start_ms,
@@ -1024,7 +1158,21 @@ class HarnessRunner:
                 MissionStatus.RUNNING,
             )
 
-        dstore, manifest_path = self._resolve_dataset(spec)
+        dstore, manifest_path, ds_err = self._resolve_dataset(spec)
+        if ds_err is not None:
+            return (
+                ToolResult(
+                    status=ToolStatus.ERROR,
+                    errors=(
+                        {
+                            "path": "dataset",
+                            "code": "DATASET_INTEGRITY_MISMATCH",
+                            "message": ds_err,
+                        },
+                    ),
+                ),
+                MissionStatus.RUNNING,
+            )
         if dstore is None or manifest_path is None:
             return (
                 ToolResult(
@@ -1172,7 +1320,21 @@ class HarnessRunner:
                 None,
             )
 
-        dstore, manifest_path = self._resolve_dataset(spec)
+        dstore, manifest_path, ds_err = self._resolve_dataset(spec)
+        if ds_err is not None:
+            return (
+                ToolResult(
+                    status=ToolStatus.ERROR,
+                    errors=(
+                        {
+                            "path": "dataset",
+                            "code": "DATASET_INTEGRITY_MISMATCH",
+                            "message": ds_err,
+                        },
+                    ),
+                ),
+                None,
+            )
         if dstore is None or manifest_path is None:
             return (
                 ToolResult(
@@ -1273,7 +1435,18 @@ class HarnessRunner:
                     },
                 ),
             )
-        dstore, manifest_path = self._resolve_dataset(spec)
+        dstore, manifest_path, ds_err = self._resolve_dataset(spec)
+        if ds_err is not None:
+            return ToolResult(
+                status=ToolStatus.ERROR,
+                errors=(
+                    {
+                        "path": "dataset",
+                        "code": "DATASET_INTEGRITY_MISMATCH",
+                        "message": ds_err,
+                    },
+                ),
+            )
         if dstore is None or manifest_path is None:
             return ToolResult(
                 status=ToolStatus.ERROR,

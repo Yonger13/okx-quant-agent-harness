@@ -39,6 +39,7 @@ class _ReplayState:
     strategy_targets: dict[str, int] = field(default_factory=dict)
     risk_decisions: dict[str, str] = field(default_factory=dict)
     oms_states: dict[str, str] = field(default_factory=dict)
+    order_params: dict[str, dict[str, str]] = field(default_factory=dict)
     accepted_qty: dict[str, Decimal] = field(default_factory=dict)
     seen_fill_keys: set[str] = field(default_factory=set)
     order_to_intent: dict[str, str] = field(default_factory=dict)
@@ -50,6 +51,7 @@ class _ReplayState:
             strategy_targets=dict(self.strategy_targets),
             risk_decisions=dict(self.risk_decisions),
             oms_states=dict(self.oms_states),
+            order_params={k: dict(v) for k, v in self.order_params.items()},
             accepted_qty=dict(self.accepted_qty),
             seen_fill_keys=set(self.seen_fill_keys),
             order_to_intent=dict(self.order_to_intent),
@@ -57,17 +59,21 @@ class _ReplayState:
 
     def stage_snapshot(self, *, key_by_intent: bool = False) -> dict[str, Any]:
         if key_by_intent:
-            oms_view = {
-                self.order_to_intent.get(oid, oid): st
-                for oid, st in sorted(self.oms_states.items())
-            }
+            oms_view: dict[str, Any] = {}
+            for oid, st in sorted(self.oms_states.items()):
+                k = self.order_to_intent.get(oid, oid)
+                params = self.order_params.get(oid)
+                oms_view[k] = {"state": st, **params} if params else {"state": st}
             merge_agg: dict[str, Decimal] = {}
             for oid, qty in self.accepted_qty.items():
                 k = self.order_to_intent.get(oid, oid)
                 merge_agg[k] = merge_agg.get(k, ZERO) + qty
             merge_view = {k: _dec_str(v) for k, v in sorted(merge_agg.items())}
         else:
-            oms_view = dict(sorted(self.oms_states.items()))
+            oms_view = {}
+            for oid, st in sorted(self.oms_states.items()):
+                params = self.order_params.get(oid)
+                oms_view[oid] = {"state": st, **params} if params else st
             merge_view = {k: _dec_str(v) for k, v in sorted(self.accepted_qty.items())}
         return {
             "strategy": dict(sorted(self.strategy_targets.items())),
@@ -117,12 +123,18 @@ class CheckpointCache:
         self,
         *,
         max_entries: int = 2048,
+        max_index_entries: int | None = None,
         stride: int = 1,
         min_events_to_enable: int = 0,
     ) -> None:
         if stride < 1:
             raise ValueError("stride must be >= 1")
+        if max_entries < 1:
+            raise ValueError("max_entries must be >= 1")
         self._max_entries = max_entries
+        self._max_index_entries = (
+            max_index_entries if max_index_entries is not None else max(max_entries * 4, 16)
+        )
         self._stride = stride
         self._min_events_to_enable = min_events_to_enable
         self._store: dict[int, tuple[_ReplayState, _ReplayState, FirstDivergence | None]] = {}
@@ -132,6 +144,7 @@ class CheckpointCache:
         self._next_node = 1
         self.hits = 0
         self.misses = 0
+        self.index_resets = 0
 
     @property
     def stride(self) -> int:
@@ -141,8 +154,43 @@ class CheckpointCache:
     def min_events_to_enable(self) -> int:
         return self._min_events_to_enable
 
+    @property
+    def max_index_entries(self) -> int:
+        return self._max_index_entries
+
     def should_use(self, event_count: int) -> bool:
-        return event_count >= self._min_events_to_enable
+        return event_count >= self._min_events_to_enable and event_count <= self._max_index_entries
+
+    def _reset_index_keep_counters(self) -> None:
+        self._store.clear()
+        self._event_ids.clear()
+        self._root_ids.clear()
+        self._trie.clear()
+        self._next_node = 1
+        self.index_resets += 1
+
+    def prepare_for_trace(self, event_count: int) -> bool:
+        """Ensure bounded trie/event/root index capacity BEFORE indexing a trace (fixes P2-3)."""
+        if event_count > self._max_index_entries:
+            return False
+        if (
+            len(self._trie) + event_count > self._max_index_entries
+            or len(self._event_ids) + event_count > self._max_index_entries
+            or len(self._root_ids) + 1 > self._max_index_entries
+        ):
+            self._reset_index_keep_counters()
+        return True
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "store_entries": len(self._store),
+            "trie_edges": len(self._trie),
+            "event_index_entries": len(self._event_ids),
+            "root_entries": len(self._root_ids),
+            "hits": self.hits,
+            "misses": self.misses,
+            "index_resets": self.index_resets,
+        }
 
     def clear(self) -> None:
         self._store.clear()
@@ -152,6 +200,7 @@ class CheckpointCache:
         self._next_node = 1
         self.hits = 0
         self.misses = 0
+        self.index_resets = 0
 
     def __len__(self) -> int:
         return len(self._store)
@@ -165,6 +214,8 @@ class CheckpointCache:
         rkey = (tuple(sorted(initial_balances.items())), ref_variant, cand_variant)
         nid = self._root_ids.get(rkey)
         if nid is None:
+            if len(self._root_ids) >= self._max_index_entries:
+                self._reset_index_keep_counters()
             nid = self._next_node
             self._next_node += 1
             self._root_ids[rkey] = nid
@@ -231,6 +282,22 @@ def _apply_event(state: _ReplayState, event: TraceEvent, variant: str) -> None:
 
     if etype == "submit":
         state.oms_states[oid] = "pending"
+        # P1-2: Project normalized order parameters (side, qty, price, order_type, ttl) into OMS
+        params: dict[str, str] = {}
+        if "side" in p and p["side"] is not None:
+            params["side"] = str(p["side"]).upper()
+        if "qty" in p and p["qty"] is not None:
+            params["qty"] = _dec_str(parse_decimal(p["qty"]))
+        if "price" in p and p["price"] is not None:
+            params["price"] = _dec_str(parse_decimal(p["price"]))
+        if "order_type" in p and p["order_type"] is not None:
+            params["order_type"] = str(p["order_type"]).upper()
+        if "ttl_bars" in p and p["ttl_bars"] is not None:
+            params["ttl_bars"] = str(p["ttl_bars"])
+        if "time_in_force" in p and p["time_in_force"] is not None:
+            params["time_in_force"] = str(p["time_in_force"]).upper()
+        if params:
+            state.order_params[oid] = params
         reserve_amt = p.get("reserve_amount")
         reserve_ccy = str(p.get("reserve_ccy", "USDT"))
         if reserve_amt is not None:
@@ -264,7 +331,7 @@ def _apply_event(state: _ReplayState, event: TraceEvent, variant: str) -> None:
         inst_id = str(p.get("inst_id", "BTC-USDT"))
         base_ccy = str(p.get("base_ccy", "BTC"))
         quote_ccy = str(p.get("quote_ccy", "USDT"))
-        side = Side(str(p.get("side", "BUY")))
+        side = Side(str(p.get("side", "BUY")).upper())
         qty = parse_decimal(p["qty"])
         price = parse_decimal(p["price"])
         fee_ccy = str(p.get("fee_ccy", quote_ccy))
@@ -402,10 +469,13 @@ def diff_traces(
     )
     prefix_keys: list[int] = []
     if use_cache and checkpoint_cache is not None:
-        node = checkpoint_cache.root_node(trace.initial_balances, reference_variant, cand_var)
-        for ev in trace.events:
-            node = checkpoint_cache.step_prefix(node, ev)
-            prefix_keys.append(node)
+        if checkpoint_cache.prepare_for_trace(len(trace.events)):
+            node = checkpoint_cache.root_node(trace.initial_balances, reference_variant, cand_var)
+            for ev in trace.events:
+                node = checkpoint_cache.step_prefix(node, ev)
+                prefix_keys.append(node)
+        else:
+            use_cache = False
 
     start_idx = 0
     cache_hits = 0
@@ -496,15 +566,62 @@ def _external_input_fields(ev: TraceEvent) -> dict[str, Any]:
     """Extract external venue/market input fields (ignoring internal strategy/risk outputs)."""
     if ev.event_type == "fill":
         return {
-            "side": ev.payload.get("side"),
-            "qty": ev.payload.get("qty"),
-            "price": ev.payload.get("price"),
+            "side": str(ev.payload.get("side", "")).upper(),
+            "qty": _dec_str(parse_decimal(ev.payload["qty"])) if "qty" in ev.payload else None,
+            "price": (
+                _dec_str(parse_decimal(ev.payload["price"])) if "price" in ev.payload else None
+            ),
             "fee_ccy": ev.payload.get("fee_ccy"),
-            "fee": ev.payload.get("fee"),
+            "fee": _dec_str(parse_decimal(ev.payload.get("fee", "0"))),
         }
     if ev.event_type == "bar":
         return dict(ev.payload)
     return {}
+
+
+def _aggregate_external_fills(fills: list[TraceEvent]) -> dict[str, Any]:
+    """Aggregate external fill economics across split partial fills of a single intent."""
+    total_qty = ZERO
+    total_notional = ZERO
+    fees: dict[str, Decimal] = {}
+    sides: set[str] = set()
+    for ev in fills:
+        p = ev.payload
+        q = parse_decimal(p["qty"])
+        px = parse_decimal(p["price"])
+        fc = str(p.get("fee_ccy", p.get("quote_ccy", "USDT")))
+        f = parse_decimal(p.get("fee", "0"))
+        sides.add(str(p.get("side", "BUY")).upper())
+        total_qty += q
+        total_notional += q * px
+        fees[fc] = fees.get(fc, ZERO) + f
+    return {
+        "sides": sorted(sides),
+        "total_qty": _dec_str(total_qty),
+        "total_notional": _dec_str(total_notional),
+        "fees": {k: _dec_str(v) for k, v in sorted(fees.items())},
+    }
+
+
+def _group_events_by_intent(events: list[TraceEvent]) -> dict[str, list[TraceEvent]]:
+    """Group core events by semantic business_intent_key (propagating via order_id)."""
+    oid_to_intent: dict[str, str] = {}
+    for ev in events:
+        if ev.order_id and ev.business_intent_key and ev.order_id not in oid_to_intent:
+            oid_to_intent[ev.order_id] = ev.business_intent_key
+
+    groups: dict[str, list[TraceEvent]] = {}
+    for ev in events:
+        if ev.business_intent_key:
+            key = ev.business_intent_key
+        elif ev.order_id and ev.order_id in oid_to_intent:
+            key = oid_to_intent[ev.order_id]
+        elif ev.order_id:
+            key = f"order:{ev.order_id}"
+        else:
+            key = f"event:{ev.event_id}"
+        groups.setdefault(key, []).append(ev)
+    return groups
 
 
 def compare_runs(
@@ -514,14 +631,13 @@ def compare_runs(
     left_variant: str | None = None,
     right_variant: str | None = None,
 ) -> DiffReport:
-    """Compare TWO independent execution traces stage-by-stage (fixes R06!).
+    """Compare TWO independent execution traces aligned by semantic intent & stage (R06 / P1-2).
 
-    - Reads and replays BOTH ``left`` and ``right`` independently (symmetric under swap).
-    - Checks completeness, gap events, and opening balance compatibility first.
-    - Aligns events step-by-step by semantic key (``event_type``, ``business_intent_key`` /
-      position index), comparing ``input -> strategy -> risk -> oms -> merge -> ledger``.
-    - Identical inputs with diverging strategy target (e.g., 0 vs 1,000 bps) pinpoint
-      ``DiffStage.STRATEGY`` with ``DiffOutcome.INTERNAL_DIFFERENCE``.
+    - Symmetric under ``(left, right)`` swap and invariant to reordering independent intents.
+    - Compares actual order parameters (side, qty, price, order_type, ttl) in the OMS stage.
+    - Supports same-intent split fills (comparing aggregated external economics + final ledger).
+    - Returns ``INSUFFICIENT_EVIDENCE`` on incomplete captures, asymmetric gaps, or ambiguous
+      1-to-many submit mappings for the same business intent key.
     """
     notes: list[str] = []
     if not left.complete or not right.complete:
@@ -535,7 +651,6 @@ def compare_runs(
             missing_evidence_notes=tuple(notes),
         )
 
-    # Reject if either side recorded unresolved market gap events that prevent comparability
     left_gaps = [e.event_id for e in left.events if e.event_type == "gap"]
     right_gaps = [e.event_id for e in right.events if e.event_type == "gap"]
     if left_gaps != right_gaps:
@@ -562,6 +677,34 @@ def compare_runs(
             missing_evidence_notes=("Opening balances differ between left and right runs",),
         )
 
+    l_core = [e for e in left.events if e.event_type not in {"ticker", "gap"}]
+    r_core = [e for e in right.events if e.event_type not in {"ticker", "gap"}]
+
+    l_groups = _group_events_by_intent(l_core)
+    r_groups = _group_events_by_intent(r_core)
+    all_keys = sorted(set(l_groups) | set(r_groups))
+
+    # Reject ambiguous 1-to-many submit mappings under the same business_intent_key
+    for ik in all_keys:
+        l_subs = [e for e in l_groups.get(ik, []) if e.event_type == "submit"]
+        r_subs = [e for e in r_groups.get(ik, []) if e.event_type == "submit"]
+        if len(l_subs) > 1 or len(r_subs) > 1:
+            return DiffReport(
+                mode=DiagnosticMode.DUAL_RUN,
+                outcome=DiffOutcome.INSUFFICIENT_EVIDENCE,
+                missing_evidence_notes=(
+                    f"Ambiguous 1-to-many submit alignment for intent {ik!r}: "
+                    f"left_submits={len(l_subs)}, right_submits={len(r_subs)}",
+                ),
+            )
+
+    def _intent_sort_key(ik: str) -> tuple[int, str]:
+        l_ts = min((e.recv_ts_ms for e in l_groups.get(ik, [])), default=10**18)
+        r_ts = min((e.recv_ts_ms for e in r_groups.get(ik, [])), default=10**18)
+        return (min(l_ts, r_ts), ik)
+
+    ordered_intents = sorted(all_keys, key=_intent_sort_key)
+
     l_init: dict[str, Decimal | str | int] = dict(left.initial_balances)
     r_init: dict[str, Decimal | str | int] = dict(right.initial_balances)
     l_state = _ReplayState(ledger=Ledger(l_init))
@@ -569,64 +712,13 @@ def compare_runs(
     l_var = left_variant or left.variant
     r_var = right_variant or right.variant
 
-    # Ignore pure ticker distractors when aligning independent streams
-    l_core = [e for e in left.events if e.event_type not in {"ticker", "gap"}]
-    r_core = [e for e in right.events if e.event_type not in {"ticker", "gap"}]
-
     first: FirstDivergence | None = None
-    max_len = max(len(l_core), len(r_core))
-    comparable = min(len(l_core), len(r_core))
+    comparable = 0
 
-    for idx in range(max_len):
-        le = l_core[idx] if idx < len(l_core) else None
-        re = r_core[idx] if idx < len(r_core) else None
-
-        if le is not None:
-            _apply_event(l_state, le, l_var)
-        if re is not None:
-            _apply_event(r_state, re, r_var)
-
+    def _check_stages(ref_ev: TraceEvent, ik: str) -> None:
+        nonlocal first
         if first is not None:
-            continue
-
-        # Structural mismatch (one side emitted an event the other did not)
-        if le is None or re is None:
-            present = le or re
-            assert present is not None
-            stage = (
-                DiffStage.STRATEGY
-                if present.event_type == "signal"
-                else DiffStage.RISK
-                if present.event_type == "risk"
-                else DiffStage.MERGE
-                if present.event_type == "fill"
-                else DiffStage.OMS
-            )
-            first = FirstDivergence(
-                event_id=present.event_id,
-                engine_seq=present.engine_seq,
-                stage=stage,
-                business_intent_key=present.business_intent_key,
-                left_value=le.model_dump(mode="json") if le is not None else None,
-                right_value=re.model_dump(mode="json") if re is not None else None,
-            )
-            continue
-
-        # Check external input differences first (e.g. venue fill price differs)
-        l_in = _external_input_fields(le)
-        r_in = _external_input_fields(re)
-        if le.event_type == re.event_type and l_in != r_in:
-            first = FirstDivergence(
-                event_id=le.event_id,
-                engine_seq=le.engine_seq,
-                stage=DiffStage.INPUT,
-                business_intent_key=le.business_intent_key or re.business_intent_key,
-                left_value=l_in,
-                right_value=r_in,
-                upstream_event_ids=le.requires,
-            )
-            continue
-
+            return
         l_snap = l_state.stage_snapshot(key_by_intent=True)
         r_snap = r_state.stage_snapshot(key_by_intent=True)
         for stage in (
@@ -638,15 +730,143 @@ def compare_runs(
         ):
             if l_snap[stage.value] != r_snap[stage.value]:
                 first = FirstDivergence(
-                    event_id=le.event_id,
-                    engine_seq=le.engine_seq,
+                    event_id=ref_ev.event_id,
+                    engine_seq=ref_ev.engine_seq,
                     stage=stage,
-                    business_intent_key=le.business_intent_key or re.business_intent_key,
+                    business_intent_key=ref_ev.business_intent_key or ik,
                     left_value=l_snap[stage.value],
                     right_value=r_snap[stage.value],
-                    upstream_event_ids=le.requires,
+                    upstream_event_ids=ref_ev.requires,
                 )
-                break
+                return
+
+    for ik in ordered_intents:
+        l_evs = l_groups.get(ik, [])
+        r_evs = r_groups.get(ik, [])
+        l_types = [e.event_type for e in l_evs]
+        r_types = [e.event_type for e in r_evs]
+        l_nonfill = [e for e in l_evs if e.event_type != "fill"]
+        r_nonfill = [e for e in r_evs if e.event_type != "fill"]
+        l_fills = [e for e in l_evs if e.event_type == "fill"]
+        r_fills = [e for e in r_evs if e.event_type == "fill"]
+
+        # Branch 1: Exact 1-to-1 event sequence alignment (preserves transient detection)
+        if l_types == r_types:
+            comparable += len(l_evs)
+            for le, re in zip(l_evs, r_evs, strict=True):
+                _apply_event(l_state, le, l_var)
+                _apply_event(r_state, re, r_var)
+                if first is not None:
+                    continue
+                l_in = _external_input_fields(le)
+                r_in = _external_input_fields(re)
+                if l_in != r_in:
+                    first = FirstDivergence(
+                        event_id=le.event_id,
+                        engine_seq=le.engine_seq,
+                        stage=DiffStage.INPUT,
+                        business_intent_key=le.business_intent_key or ik,
+                        left_value=l_in,
+                        right_value=r_in,
+                        upstream_event_ids=le.requires,
+                    )
+                    continue
+                _check_stages(le, ik)
+            continue
+
+        # Branch 2: Same-intent split partial fills (different fill counts, same non-fill lifecycle)
+        if (
+            [e.event_type for e in l_nonfill] == [e.event_type for e in r_nonfill]
+            and len(l_fills) >= 1
+            and len(r_fills) >= 1
+        ):
+            l_first_fill_pos = next(i for i, e in enumerate(l_evs) if e.event_type == "fill")
+            r_first_fill_pos = next(i for i, e in enumerate(r_evs) if e.event_type == "fill")
+            l_pre = [e for e in l_evs[:l_first_fill_pos] if e.event_type != "fill"]
+            r_pre = [e for e in r_evs[:r_first_fill_pos] if e.event_type != "fill"]
+            l_post = [e for e in l_evs[l_first_fill_pos:] if e.event_type != "fill"]
+            r_post = [e for e in r_evs[r_first_fill_pos:] if e.event_type != "fill"]
+            if len(l_pre) == len(r_pre) and len(l_post) == len(r_post):
+                comparable += len(l_pre) + 1 + len(l_post)
+                for le, re in zip(l_pre, r_pre, strict=True):
+                    _apply_event(l_state, le, l_var)
+                    _apply_event(r_state, re, r_var)
+                    _check_stages(le, ik)
+
+                for lf in l_fills:
+                    _apply_event(l_state, lf, l_var)
+                for rf in r_fills:
+                    _apply_event(r_state, rf, r_var)
+
+                if first is None:
+                    l_agg = _aggregate_external_fills(l_fills)
+                    r_agg = _aggregate_external_fills(r_fills)
+                    if l_agg != r_agg:
+                        first = FirstDivergence(
+                            event_id=l_fills[0].event_id,
+                            engine_seq=l_fills[0].engine_seq,
+                            stage=DiffStage.INPUT,
+                            business_intent_key=ik,
+                            left_value=l_agg,
+                            right_value=r_agg,
+                            upstream_event_ids=l_fills[0].requires,
+                        )
+                    else:
+                        _check_stages(l_fills[-1], ik)
+
+                for le, re in zip(l_post, r_post, strict=True):
+                    _apply_event(l_state, le, l_var)
+                    _apply_event(r_state, re, r_var)
+                    _check_stages(le, ik)
+                continue
+
+        # Branch 3: Structural mismatch within this intent (one side emitted missing/extra events)
+        comparable += min(len(l_evs), len(r_evs))
+        max_len = max(len(l_evs), len(r_evs))
+        for idx in range(max_len):
+            le_opt: TraceEvent | None = l_evs[idx] if idx < len(l_evs) else None
+            re_opt: TraceEvent | None = r_evs[idx] if idx < len(r_evs) else None
+            if le_opt is not None:
+                _apply_event(l_state, le_opt, l_var)
+            if re_opt is not None:
+                _apply_event(r_state, re_opt, r_var)
+            if first is not None:
+                continue
+            if le_opt is None or re_opt is None or le_opt.event_type != re_opt.event_type:
+                present = le_opt or re_opt
+                assert present is not None
+                stage = (
+                    DiffStage.STRATEGY
+                    if present.event_type == "signal"
+                    else DiffStage.RISK
+                    if present.event_type == "risk"
+                    else DiffStage.MERGE
+                    if present.event_type == "fill"
+                    else DiffStage.OMS
+                )
+                first = FirstDivergence(
+                    event_id=present.event_id,
+                    engine_seq=present.engine_seq,
+                    stage=stage,
+                    business_intent_key=present.business_intent_key or ik,
+                    left_value=le_opt.model_dump(mode="json") if le_opt is not None else None,
+                    right_value=re_opt.model_dump(mode="json") if re_opt is not None else None,
+                )
+                continue
+            l_in = _external_input_fields(le_opt)
+            r_in = _external_input_fields(re_opt)
+            if l_in != r_in:
+                first = FirstDivergence(
+                    event_id=le_opt.event_id,
+                    engine_seq=le_opt.engine_seq,
+                    stage=DiffStage.INPUT,
+                    business_intent_key=le_opt.business_intent_key or ik,
+                    left_value=l_in,
+                    right_value=r_in,
+                    upstream_event_ids=le_opt.requires,
+                )
+                continue
+            _check_stages(le_opt, ik)
 
     l_end = l_state.stage_snapshot(key_by_intent=True)
     r_end = r_state.stage_snapshot(key_by_intent=True)

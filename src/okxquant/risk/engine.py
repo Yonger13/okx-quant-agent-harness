@@ -150,23 +150,35 @@ class RiskEngine:
         self._consecutive_rejections = 0
         self._req_timestamps: deque[int] = deque()
 
-        if self._halt_store is not None:
-            for rec in self._halt_store.load_active_halts():
-                self._active_halts[rec.halt_id] = rec
+        self._sync_halts_from_store()
+
+    def _sync_halts_from_store(self) -> None:
+        """Synchronize active halts from the shared persistent HaltStore (in- & cross-process)."""
+        if self._halt_store is None:
+            return
+        persisted = self._halt_store.load_active_halts()
+        self._active_halts = {
+            rec.halt_id: rec
+            for rec in persisted
+            if rec.account_id == self._account_id and rec.env in {self._env, "*"}
+        }
 
     @property
     def is_halted(self) -> bool:
+        self._sync_halts_from_store()
         return len(self._active_halts) > 0
 
     @property
     def active_halts(self) -> tuple[HaltRecord, ...]:
+        self._sync_halts_from_store()
         return tuple(sorted(self._active_halts.values(), key=lambda h: h.halt_id))
 
     @property
     def halt_reason(self) -> str:
-        if not self._active_halts:
+        halts = self.active_halts
+        if not halts:
             return ""
-        return "; ".join(f"{h.halt_id}: {h.reason}" for h in self.active_halts)
+        return "; ".join(f"{h.halt_id}: {h.reason}" for h in halts)
 
     @property
     def peak_equity(self) -> Decimal:
@@ -208,6 +220,7 @@ class RiskEngine:
         """Clear ONLY the exact matching ``(source, instance_id)`` halt."""
         if not operator.strip() or not reason.strip():
             raise ValueError("Operator identity and clear reason are required")
+        self._sync_halts_from_store()
         halt_id = f"{source.value}:{instance_id}"
         if halt_id not in self._active_halts:
             return False
@@ -245,6 +258,7 @@ class RiskEngine:
             )
             return
         # Clear operator-clearable halts only (manual, drawdown, rejection)
+        self._sync_halts_from_store()
         clearable = [
             h
             for h in list(self._active_halts.values())

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import statistics
 import tempfile
 import time
@@ -953,37 +954,56 @@ def run_checkpoint_cache_benchmark(*, rounds: int = 5) -> dict[str, Any]:
     report: dict[str, Any] = {"interleaved_rounds": rounds, "strata": {}}
     all_outputs_identical = True
 
+    def _semantic_snapshot(res: Any, sig: Any) -> dict[str, Any]:
+        """Full semantic snapshot: retained IDs, minimality, first div, end states & pack."""
+        check = diff_traces(res.reduced_trace)
+        pack = export_regression_pack(res, sig)
+        return {
+            "retained_event_ids": res.retained_event_ids,
+            "minimality_status": res.minimality_status.value,
+            "first": check.first.model_dump(mode="json") if check.first else None,
+            "left_end_state": check.left_end_state,
+            "right_end_state": check.right_end_state,
+            "pack_sha256": pack.trace_sha256,
+            "pack_expected_ref_end": pack.expected_reference_end,
+            "pack_trace": pack.trace.model_dump(mode="json"),
+        }
+
     for stratum_name, workload in strata.items():
         avg_events = round(sum(len(t.events) for t, _ in workload) / len(workload), 1)
         round_timings: dict[str, list[float]] = {name: [] for name, _ in policies}
         mem_peak_kb: dict[str, float] = {}
         replayed_totals: dict[str, int] = {}
         cache_hits_totals: dict[str, int] = {}
-        ref_signatures: list[tuple[tuple[str, ...], str]] = []
+        ref_snapshots: list[dict[str, Any]] = []
 
-        # Warmup pass (not timed)
+        # Warmup pass & full semantic reference capture (not timed)
         for tr, sig in workload:
             r_ref = reduce_trace(tr, sig, dependency_aware=True, checkpoint_cache=None)
-            ref_signatures.append((r_ref.retained_event_ids, r_ref.minimality_status.value))
+            ref_snapshots.append(_semantic_snapshot(r_ref, sig))
 
-        # Interleaved timed rounds
+        # Interleaved timed rounds (timing excludes pack verification!)
         for r_idx in range(rounds):
             for name, cfg in policies:
                 t0 = time.perf_counter()
                 rep_events = 0
                 hits = 0
-                for idx, (tr, sig) in enumerate(workload):
+                round_results: list[Any] = []
+                for tr, sig in workload:
                     cache = CheckpointCache(**cfg) if cfg is not None else None
                     res = reduce_trace(tr, sig, dependency_aware=True, checkpoint_cache=cache)
                     rep_events += res.total_replayed_events
                     hits += res.cache_hits
-                    if (res.retained_event_ids, res.minimality_status.value) != ref_signatures[idx]:
-                        all_outputs_identical = False
+                    if r_idx == 0:
+                        round_results.append((res, sig))
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 round_timings[name].append(elapsed_ms)
                 if r_idx == 0:
                     replayed_totals[name] = rep_events
                     cache_hits_totals[name] = hits
+                    for idx, (res_i, sig_i) in enumerate(round_results):
+                        if _semantic_snapshot(res_i, sig_i) != ref_snapshots[idx]:
+                            all_outputs_identical = False
 
         # Separate peak memory measurement via tracemalloc (outside wall-clock timing!)
         for name, cfg in policies:
@@ -1016,10 +1036,43 @@ def run_checkpoint_cache_benchmark(*, rounds: int = 5) -> dict[str, Any]:
             "policies": policy_stats,
         }
 
+    # P2-3: Verify bounded index growth under long reuse (max_entries=4 over 250 unique traces)
+    reuse_cache = CheckpointCache(max_entries=4, stride=1, min_events_to_enable=0)
+    for i in range(250):
+        single_tr = ExecutionTrace(
+            run_id=f"REUSE-{i}",
+            events=(
+                TraceEvent(
+                    event_id=f"tk-{i}",
+                    engine_seq=1,
+                    event_type="ticker",
+                    recv_ts_ms=1000 + i,
+                    payload={"px": str(50000 + i)},
+                ),
+            ),
+        )
+        diff_traces(single_tr, checkpoint_cache=reuse_cache)
+    reuse_stats = reuse_cache.stats()
+    report["long_reuse_bounded_index_check"] = {
+        "unique_traces_replayed": 250,
+        "max_entries": 4,
+        "max_index_entries": reuse_cache.max_index_entries,
+        **reuse_stats,
+        "all_structures_bounded": (
+            reuse_stats["store_entries"] <= 4
+            and reuse_stats["trie_edges"] <= reuse_cache.max_index_entries
+            and reuse_stats["event_index_entries"] <= reuse_cache.max_index_entries
+        ),
+    }
+
     report["outputs_bit_for_bit_identical"] = all_outputs_identical
+    report["equivalence_scope"] = (
+        "Verified retained_event_ids, minimality_status, first divergence, "
+        "left/right end states, and full exported RegressionPack payload/SHA-256."
+    )
     report["default_policy_recommendation"] = (
         "adaptive_stride4_min64 (bypass cache on tiny traces < 64 events where full replay "
-        "has lowest overhead; enable sparse stride=4 structural cloning on longer traces)"
+        "has lowest overhead; enable sparse stride=4 bounded Prefix-Trie on longer traces)"
     )
     return report
 
@@ -1067,6 +1120,7 @@ def run_fault_attribution_ablation() -> dict[str, Any]:
 
         summary: dict[str, Any] = {
             "execution_mode": "deterministic_rule_scripted",
+            "protocol_variant": "given_neutral_alert_no_label_leakage",
             "real_llm_groups_status": "pending_api_key_not_run_offline",
             "total_paired_tasks": len(tasks),
             "groups": {},
@@ -1085,7 +1139,9 @@ def run_fault_attribution_ablation() -> dict[str, Any]:
             internal_fault_tasks = 0
             faults_isolated = 0
             semantic_mis_mutation_tasks = 0
-            semantic_mis_mutation_count = 0
+            proposed_semantic_mutations = 0
+            rejected_semantic_mutations = 0
+            accepted_semantic_mutations = 0
 
             normal_tasks = 0
             normal_false_halts = 0
@@ -1126,11 +1182,12 @@ def run_fault_attribution_ablation() -> dict[str, Any]:
                         ),
                     )
                 )
+                # P2-2: Strictly neutral alert text (NEVER leak task_class into agent context!)
                 runner.attach_suspected_anomaly(
                     mid,
                     left_run_id=left_tr.run_id,
                     right_run_id=right_tr.run_id,
-                    description=f"Dual-run consistency check ({task_class})",
+                    description="Observed reconciliation or execution discrepancy requiring check",
                 )
                 agent = IterativeResearchAgent(
                     inst_id="BTC-USDT",
@@ -1142,17 +1199,36 @@ def run_fault_attribution_ablation() -> dict[str, Any]:
                 runner.run(mid, agent, max_steps=18)
                 _, status, usage = store.get_mission(mid)
                 total_tool_actions += usage.tool_calls
-                for call in store.list_tool_calls(mid):
+                calls = store.list_tool_calls(mid)
+                task_proposed_mut = 0
+                task_rejected_mut = 0
+                task_accepted_mut = 0
+                for call in calls:
                     tname = str(call["tool_name"])
                     per_tool_counts[tname] = per_tool_counts.get(tname, 0) + 1
+                    # P2-2: Count semantic child strategy revisions from persisted Harness logs
+                    if task_class == "internal_fault" and tname == "submit_strategy":
+                        call_args = json.loads(str(call["args_json"]))
+                        spec_dict = call_args.get("spec") or {}
+                        if spec_dict.get("parent_version_id") is not None:
+                            task_proposed_mut += 1
+                            res_obj = json.loads(str(call["result_json"]))
+                            if call["status"] == "ok" and not (res_obj.get("payload") or {}).get(
+                                "reused_existing"
+                            ):
+                                task_accepted_mut += 1
+                            elif call["status"] != "ok":
+                                task_rejected_mut += 1
 
                 if task_class == "internal_fault":
                     internal_fault_tasks += 1
                     if status is MissionStatus.BLOCKED_BY_ENGINE:
                         faults_isolated += 1
-                    if agent.erroneous_mutations_under_fault > 0:
+                    if task_proposed_mut > 0:
                         semantic_mis_mutation_tasks += 1
-                    semantic_mis_mutation_count += agent.erroneous_mutations_under_fault
+                    proposed_semantic_mutations += task_proposed_mut
+                    rejected_semantic_mutations += task_rejected_mut
+                    accepted_semantic_mutations += task_accepted_mut
                 elif task_class in {"normal", "strategy_failure"}:
                     normal_tasks += 1
                     if status is MissionStatus.BLOCKED_BY_ENGINE:
@@ -1175,7 +1251,10 @@ def run_fault_attribution_ablation() -> dict[str, Any]:
                 "semantic_mis_mutation_rate": round(
                     semantic_mis_mutation_tasks / internal_fault_tasks, 4
                 ),
-                "semantic_mis_mutation_count": semantic_mis_mutation_count,
+                "semantic_mis_mutation_count": accepted_semantic_mutations,
+                "proposed_semantic_mutations": proposed_semantic_mutations,
+                "rejected_semantic_mutations": rejected_semantic_mutations,
+                "accepted_semantic_mutations": accepted_semantic_mutations,
                 "normal_tasks": normal_tasks,
                 "normal_false_halts": normal_false_halts,
                 "normal_false_halt_rate": round(normal_false_halts / normal_tasks, 4),
@@ -1189,6 +1268,16 @@ def run_fault_attribution_ablation() -> dict[str, Any]:
                 "total_tool_actions": total_tool_actions,
                 "per_tool_action_counts": dict(sorted(per_tool_counts.items())),
             }
+
+        # P2-2: Explicit unprompted discovery note (autonomous discovery without pre-alert)
+        summary["unprompted_discovery_status"] = {
+            "mode": "pending_real_llm_evaluation",
+            "note": (
+                "The 20-task ablation above evaluates attribution given a neutral discrepancy "
+                "alert (zero label text leaked). Autonomous unprompted fault discovery requires "
+                "real LLM reasoning evaluation with API keys."
+            ),
+        }
         return summary
 
 
@@ -1245,10 +1334,19 @@ def run_strategy_search_ablation(
                 instrument=instrument,
                 config=BacktestConfig(fee_bps=10, slippage_bps=5),
             )
+            # P2-1: Enforce identical protocol eligibility rules (min_trades=1, dd<=1000, ret>=-500)
+            sma_meets_gates = (
+                sma_bt.metrics.invariant_violation_count == 0
+                and sma_bt.metrics.total_fills >= 1
+                and sma_bt.metrics.max_drawdown_bps <= 1000
+                and sma_bt.metrics.net_return_bps >= -500
+            )
             group_metrics["fixed_sma_baseline"].append(
                 {
+                    "direct_backtest_only": True,
                     "nominated": True,
-                    "sealed_passed": sma_bt.metrics.net_return_bps >= -500,
+                    "sealed_passed": sma_meets_gates,
+                    "sealed_fills": sma_bt.metrics.total_fills,
                     "valid_rate": 1.0,
                     "unique_candidates": 1,
                     "sealed_net_return_bps": sma_bt.metrics.net_return_bps,
@@ -1297,6 +1395,7 @@ def run_strategy_search_ablation(
                     sealed_passed = False
                     sealed_ret: int | None = None
                     sealed_dd: int | None = None
+                    sealed_fills = 0
                     if nominated:
                         evaluator = SealedHoldoutEvaluator(store, ds_store)
                         cert = evaluator.evaluate_nominated(
@@ -1306,11 +1405,14 @@ def run_strategy_search_ablation(
                         sealed_passed = cert.eligible_for_paper
                         sealed_ret = cert.sealed_metrics.net_return_bps
                         sealed_dd = cert.sealed_metrics.max_drawdown_bps
+                        sealed_fills = cert.sealed_metrics.total_fills
                     store.close()
                     group_metrics[group_name].append(
                         {
+                            "direct_backtest_only": False,
                             "nominated": nominated,
                             "sealed_passed": sealed_passed,
+                            "sealed_fills": sealed_fills,
                             "valid_rate": sc.valid_candidate_rate,
                             "unique_candidates": usage.unique_candidates,
                             "sealed_net_return_bps": sealed_ret,
@@ -1321,6 +1423,7 @@ def run_strategy_search_ablation(
     aggregated: dict[str, Any] = {}
     for gname, rows in group_metrics.items():
         n = len(rows)
+        is_direct = bool(rows and rows[0].get("direct_backtest_only"))
         nom_rows = [r for r in rows if r["nominated"] and r["sealed_net_return_bps"] is not None]
         nom_n = len(nom_rows)
         passed_n = sum(1 for r in rows if r["sealed_passed"])
@@ -1337,12 +1440,17 @@ def run_strategy_search_ablation(
         uncond_ret = round(
             sum(int(r["sealed_net_return_bps"] or 0) for r in rows) / n, 2
         )
+        mean_fills = round(sum(int(r.get("sealed_fills", 0)) for r in rows) / n, 2)
         aggregated[gname] = {
+            "evaluation_mode": (
+                "direct_backtest_reference" if is_direct else "governed_research_nomination"
+            ),
             "runs": n,
-            "nominated_runs": nom_n,
-            "un_nominated_runs": n - nom_n,
-            "nomination_rate": round(nom_n / n, 4),
+            "nominated_runs": None if is_direct else nom_n,
+            "un_nominated_runs": None if is_direct else (n - nom_n),
+            "nomination_rate": None if is_direct else round(nom_n / n, 4),
             "sealed_pass_rate": round(passed_n / n, 4),
+            "mean_sealed_fills": mean_fills,
             "mean_valid_candidate_rate": round(sum(r["valid_rate"] for r in rows) / n, 4),
             "mean_unique_candidates": round(sum(r["unique_candidates"] for r in rows) / n, 2),
             "conditional_mean_sealed_net_return_bps": cond_ret,

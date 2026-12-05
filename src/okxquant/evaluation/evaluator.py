@@ -22,8 +22,8 @@ from okxquant.engine import (
     run_cost_stress_suite,
     run_lookahead_perturbation_check,
 )
-from okxquant.harness.models import EvaluationProtocol, MissionStatus
-from okxquant.market import ParquetDatasetStore
+from okxquant.harness.models import EvaluationProtocol, MissionSpec, MissionStatus
+from okxquant.market import DatasetManifest, DatasetTamperError, ParquetDatasetStore
 from okxquant.spec.dsl import StrategySpec
 from okxquant.storage.sqlite_store import SQLiteHarnessStore
 from okxquant.strategy.protocol import Strategy
@@ -237,6 +237,63 @@ def run_red_team_gate(
     )
 
 
+def validate_mission_dataset_manifest(
+    *,
+    store: SQLiteHarnessStore,
+    spec: MissionSpec,
+    dataset_store: ParquetDatasetStore,
+    manifest_path: str | Path,
+) -> DatasetManifest:
+    """Validate dataset ID, content hash, instrument, bar, window, and Parquet file hashes.
+
+    Runs BEFORE acquiring any one-shot sealed holdout lock so wrong/tampered manifests fail fast
+    without burning the mission's sealed evaluation opportunity.
+    """
+    try:
+        manifest = dataset_store.verify_manifest_files(manifest_path)
+    except DatasetTamperError as exc:
+        raise ValueError(f"Dataset integrity check failed: {exc}") from exc
+
+    if manifest.dataset_id != spec.splits.dataset_id:
+        raise ValueError(
+            f"Manifest dataset_id {manifest.dataset_id!r} does not match mission "
+            f"splits.dataset_id {spec.splits.dataset_id!r}"
+        )
+    if manifest.instrument.inst_id not in spec.allowed_instruments:
+        raise ValueError(
+            f"Manifest instrument {manifest.instrument.inst_id!r} not in mission "
+            f"allowed_instruments {spec.allowed_instruments}"
+        )
+    if manifest.bar not in spec.allowed_bars:
+        raise ValueError(
+            f"Manifest bar {manifest.bar.value!r} not in mission allowed_bars"
+        )
+    if (
+        manifest.start_ts_ms > spec.splits.sealed_start_ms
+        or manifest.end_ts_ms < spec.splits.sealed_end_ms
+    ):
+        raise ValueError(
+            "Manifest coverage does not span mission sealed window "
+            f"[{spec.splits.sealed_start_ms}, {spec.splits.sealed_end_ms}]"
+        )
+
+    binding = store.get_mission_binding(spec.mission_id)
+    if binding is not None:
+        if str(binding["dataset_id"]) != manifest.dataset_id:
+            raise ValueError(
+                f"Manifest dataset_id {manifest.dataset_id!r} does not match frozen mission "
+                f"binding {binding['dataset_id']!r}"
+            )
+        actual_hash = manifest.content_hash()
+        expected_hash = str(binding["dataset_content_hash"])
+        if actual_hash != expected_hash:
+            raise ValueError(
+                f"Manifest content hash {actual_hash!r} does not match frozen mission binding "
+                f"{expected_hash!r}; refusing to evaluate against altered or substituted dataset"
+            )
+    return manifest
+
+
 class SealedHoldoutEvaluator:
     """Isolated evaluator that alone reads sealed holdout data and issues bound certificates."""
 
@@ -252,13 +309,56 @@ class SealedHoldoutEvaluator:
         self._engine_revision = engine_revision or current_engine_revision()
         self._engine = BacktestEngine()
 
+    def _verify_nomination_evidence_intact(
+        self, spec: MissionSpec, version_id: str
+    ) -> None:
+        """Re-verify R10 evidence validity & non-quarantine before consuming sealed lock."""
+        quarantined_reason = self._store.is_version_quarantined_or_revoked(
+            spec.mission_id, version_id
+        )
+        if quarantined_reason is not None:
+            raise ValueError(
+                f"Cannot certify {version_id!r}: {quarantined_reason}"
+            )
+        exps = self._store.list_experiments(spec.mission_id, version_id=version_id)
+        ok_windows = {str(e["window_label"]) for e in exps if e["status"] == "ok"}
+        if "dev" not in ok_windows or "val" not in ok_windows:
+            raise ValueError(
+                f"Cannot certify {version_id!r}: missing valid dev/val experiments ({ok_windows})"
+            )
+        stress_rows = self._store.list_evidence(
+            spec.mission_id, version_id=version_id, tool_name="stress_test"
+        )
+        covered: set[str] = set()
+        for sr in stress_rows:
+            if sr["validity"] != "valid":
+                continue
+            sp = json.loads(sr["payload_json"])
+            covered.update(str(s) for s in (sp.get("scenarios_tested") or []))
+        missing_scens = [s for s in spec.protocol.required_stress_scenarios if s not in covered]
+        if missing_scens:
+            raise ValueError(
+                f"Cannot certify {version_id!r}: missing valid stress scenarios {missing_scens}"
+            )
+        if spec.protocol.require_red_team_gate:
+            rt_rows = self._store.list_evidence(
+                spec.mission_id, version_id=version_id, tool_name="red_team_check"
+            )
+            if not any(
+                r["validity"] == "valid" and bool(json.loads(r["payload_json"]).get("passed"))
+                for r in rt_rows
+            ):
+                raise ValueError(
+                    f"Cannot certify {version_id!r}: missing valid passed red_team_check"
+                )
+
     def evaluate_nominated(
         self,
         *,
         mission_id: str,
         manifest_path: str | Path,
     ) -> EvaluationCertificate:
-        """Consume one-shot sealed holdout lock and evaluate strictly under locked protocol."""
+        """Validate binding & evidence BEFORE acquiring one-shot lock, then evaluate."""
         spec, status, usage = self._store.get_mission(mission_id)
         if status is not MissionStatus.NOMINATED:
             raise ValueError(
@@ -268,15 +368,28 @@ class SealedHoldoutEvaluator:
             raise ValueError("Mission already exhausted max_sealed_evals")
 
         decision = self._store.get_latest_decision(mission_id)
-        if decision is None or not decision.get("version_id"):
-            raise ValueError(f"No nominated version found for mission {mission_id!r}")
+        if (
+            decision is None
+            or str(decision.get("decision_type")) != "nominate"
+            or not decision.get("version_id")
+        ):
+            raise ValueError(f"No active nomination found for mission {mission_id!r}")
         version_id = str(decision["version_id"])
 
         version_row = self._store.get_strategy_version(version_id)
         if version_row is None:
             raise KeyError(f"Nominated strategy version not found: {version_id!r}")
 
-        # Acquire one-shot cross-mission sealed lock BEFORE reading sealed data
+        # P0-4 & P0-3 pre-lock validation: failure MUST NOT waste the one-shot sealed lock!
+        self._verify_nomination_evidence_intact(spec, version_id)
+        validate_mission_dataset_manifest(
+            store=self._store,
+            spec=spec,
+            dataset_store=self._dataset_store,
+            manifest_path=manifest_path,
+        )
+
+        # Acquire one-shot cross-mission sealed lock ONLY AFTER metadata & evidence verify cleanly
         lock_key = self._store.acquire_sealed_holdout_lock(
             mission_id=mission_id,
             version_id=version_id,

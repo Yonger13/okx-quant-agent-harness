@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -495,7 +496,7 @@ class SQLiteHarnessStore:
         return [dict(r) for r in rows]
 
     def invalidate_version_evidence(self, mission_id: str, version_id: str, reason: str) -> int:
-        """Quarantine/invalidate evidence & experiments belonging to a tainted candidate."""
+        """Quarantine evidence & experiments and revoke any active nomination of version_id."""
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             c1 = self._conn.execute(
@@ -506,7 +507,7 @@ class SQLiteHarnessStore:
                 """,
                 (reason, mission_id, version_id),
             )
-            self._conn.execute(
+            c2 = self._conn.execute(
                 """
                 UPDATE experiments
                 SET status = 'quarantined'
@@ -514,11 +515,142 @@ class SQLiteHarnessStore:
                 """,
                 (mission_id, version_id),
             )
+            # If this version is currently nominated, atomically revoke nomination & re-open mission
+            m_row = self._conn.execute(
+                "SELECT status FROM missions WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            dec_row = self._conn.execute(
+                """
+                SELECT decision_type, version_id FROM decisions
+                WHERE mission_id = ? ORDER BY rowid DESC LIMIT 1
+                """,
+                (mission_id,),
+            ).fetchone()
+            if (
+                m_row is not None
+                and str(m_row["status"]) == MissionStatus.NOMINATED.value
+                and dec_row is not None
+                and str(dec_row["decision_type"]) == "nominate"
+                and str(dec_row["version_id"]) == version_id
+            ):
+                now = _utc_now()
+                self._conn.execute(
+                    """
+                    INSERT INTO decisions (
+                        decision_id, mission_id, version_id, decision_type, rationale, created_at
+                    ) VALUES (?, ?, ?, 'revoke_nomination', ?, ?)
+                    """,
+                    (
+                        f"REV-{mission_id}-{version_id}-{uuid.uuid4().hex[:8]}",
+                        mission_id,
+                        version_id,
+                        f"Nomination revoked due to quarantined evidence: {reason}",
+                        now,
+                    ),
+                )
+                self._conn.execute(
+                    "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
+                    (MissionStatus.RUNNING.value, now, mission_id),
+                )
             self._conn.execute("COMMIT")
-            return c1.rowcount
+            return max(c1.rowcount, c2.rowcount)
         except Exception:
             self._conn.execute("ROLLBACK")
             raise
+
+    def check_evidence_chain_valid(
+        self,
+        mission_id: str,
+        cited_ids: tuple[str, ...] | list[str],
+    ) -> tuple[list[str], list[str]]:
+        """Return (quarantined_ids, unknown_ids) walking full mission evidence & parent chains."""
+        unknown: list[str] = []
+        quarantined: list[str] = []
+        known = self.known_evidence_ids(mission_id)
+
+        for cid in cited_ids:
+            if cid not in known:
+                unknown.append(cid)
+                continue
+
+            # Check experiment table directly when EXP-... is cited
+            if cid.startswith("EXP-"):
+                exp = self.get_experiment(cid)
+                if exp is None or exp["mission_id"] != mission_id:
+                    unknown.append(cid)
+                    continue
+                if exp["status"] != "ok":
+                    quarantined.append(cid)
+                    continue
+                linked_ev_id = cid.removeprefix("EXP-")
+                ev_row = self.get_evidence(mission_id, linked_ev_id)
+            else:
+                ev_row = self.get_evidence(mission_id, cid)
+
+            # Walk upstream parent_evidence_id chain for any quarantined ancestor
+            visited: set[str] = set()
+            cur = ev_row
+            is_tainted = False
+            while cur is not None:
+                eid = str(cur["evidence_id"])
+                if eid in visited:
+                    break
+                visited.add(eid)
+                if str(cur["mission_id"]) != mission_id:
+                    is_tainted = True
+                    break
+                if str(cur["validity"]) != "valid":
+                    is_tainted = True
+                    break
+                # Also check if this evidence created an experiment that was later quarantined
+                exp_linked = self.get_experiment(f"EXP-{eid}")
+                if exp_linked is not None and str(exp_linked["status"]) != "ok":
+                    is_tainted = True
+                    break
+                parent_id = cur.get("parent_evidence_id")
+                cur = self.get_evidence(mission_id, str(parent_id)) if parent_id else None
+
+            if is_tainted:
+                quarantined.append(cid)
+
+        return quarantined, unknown
+
+    def is_version_quarantined_or_revoked(self, mission_id: str, version_id: str) -> str | None:
+        """Return descriptive reason if version has quarantined evidence or revoked nomination."""
+        bad_exp = self._conn.execute(
+            """
+            SELECT experiment_id, status FROM experiments
+            WHERE mission_id = ? AND version_id = ? AND status != 'ok' LIMIT 1
+            """,
+            (mission_id, version_id),
+        ).fetchone()
+        if bad_exp is not None:
+            return f"Experiment {bad_exp['experiment_id']!r} is {bad_exp['status']!r}"
+
+        bad_ev = self._conn.execute(
+            """
+            SELECT evidence_id, validity, invalidation_reason FROM evidence_store
+            WHERE mission_id = ? AND version_id = ? AND validity != 'valid' LIMIT 1
+            """,
+            (mission_id, version_id),
+        ).fetchone()
+        if bad_ev is not None:
+            return (
+                f"Evidence {bad_ev['evidence_id']!r} is {bad_ev['validity']!r}: "
+                f"{bad_ev['invalidation_reason'] or 'quarantined'}"
+            )
+
+        dec = self._conn.execute(
+            """
+            SELECT decision_type, rationale FROM decisions
+            WHERE mission_id = ? AND version_id = ? ORDER BY rowid DESC LIMIT 1
+            """,
+            (mission_id, version_id),
+        ).fetchone()
+        if dec is not None and str(dec["decision_type"]) == "revoke_nomination":
+            return f"Nomination was revoked: {dec['rationale']}"
+        return None
 
     # --- Recorded Traces Persistence (R06/R09) ---
 
@@ -551,6 +683,23 @@ class SQLiteHarnessStore:
         if row is None:
             return None
         return ToolResult.model_validate_json(row["result_json"])
+
+    def get_cached_tool_call(self, mission_id: str, action_id: str) -> dict[str, Any] | None:
+        """Return persisted (tool_name, args_json, result) for strict idempotency & conflict."""
+        row = self._conn.execute(
+            """
+            SELECT tool_name, args_json, result_json FROM tool_calls
+            WHERE mission_id = ? AND action_id = ?
+            """,
+            (mission_id, action_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "tool_name": str(row["tool_name"]),
+            "args_json": str(row["args_json"]),
+            "result": ToolResult.model_validate_json(row["result_json"]),
+        }
 
     def record_tool_call(
         self,
